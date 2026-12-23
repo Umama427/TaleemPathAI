@@ -176,7 +176,7 @@ export const api = {
     }>('/api/pipeline/analyze', {
       method: 'POST',
       body: JSON.stringify({ cvText, cvFilename, targetGoal, forceRefresh }),
-      timeoutMs: 65_000,
+      timeoutMs: 50_000,
     }),
 
   runRoadmap: (analysisId: string, forceRefresh = false) =>
@@ -187,7 +187,7 @@ export const api = {
     }>('/api/pipeline/roadmap', {
       method: 'POST',
       body: JSON.stringify({ analysisId, forceRefresh }),
-      timeoutMs: 65_000,
+      timeoutMs: 50_000,
     }),
 
   generateInterviewQuestions: (analysisId: string, forceRefresh = false) =>
@@ -198,7 +198,7 @@ export const api = {
     }>('/api/interview/questions', {
       method: 'POST',
       body: JSON.stringify({ analysisId, forceRefresh }),
-      timeoutMs: 60_000,
+      timeoutMs: 45_000,
     }),
 
   evaluateAnswer: (payload: {
@@ -211,7 +211,7 @@ export const api = {
     request<{ entry: InterviewRecord; analysis: SavedAnalysis }>('/api/interview/evaluate', {
       method: 'POST',
       body: JSON.stringify(payload),
-      timeoutMs: 60_000,
+      timeoutMs: 45_000,
     }),
 
   resetInterview: (analysisId: string) =>
@@ -226,7 +226,7 @@ export const api = {
     return request<{ transcript: string }>('/api/interview/transcribe', {
       method: 'POST',
       body: form,
-      timeoutMs: 45_000,
+      timeoutMs: 40_000,
     });
   },
 

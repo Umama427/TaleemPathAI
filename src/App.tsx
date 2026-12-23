@@ -590,12 +590,24 @@ export default function App() {
                   <section className="glass-panel-strong rounded-3xl p-6 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-6">
                     <div className="space-y-2.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                        <span className="font-semibold text-blue-700">Verified Benchmark</span>
+                        <span
+                          className={`font-semibold ${
+                            activeAnalysis.gapReport.groundingMode === 'standard_ai'
+                              ? 'text-amber-700'
+                              : 'text-blue-700'
+                          }`}
+                        >
+                          {activeAnalysis.gapReport.groundingMode === 'standard_ai'
+                            ? 'Fast AI Analysis'
+                            : 'Verified Benchmark'}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span>{activeAnalysis.cvFilename}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">
-                          {activeAnalysis.gapReport.verifiedSources.length} web sources cited
+                          {activeAnalysis.gapReport.verifiedSources.length > 0
+                            ? `${activeAnalysis.gapReport.verifiedSources.length} web sources cited`
+                            : 'Search quota paused'}
                         </span>
                         {reusedFlags.agent1 && (
                           <>
@@ -622,6 +634,11 @@ export default function App() {
                         <span className="font-semibold text-slate-800">Market context:</span>{' '}
                         {activeAnalysis.gapReport.marketContext}
                       </p>
+                      {activeAnalysis.gapReport.groundingNote && (
+                        <p className="text-[11px] text-amber-800 bg-amber-50/80 border border-amber-200/70 rounded-xl px-3 py-1.5 inline-block">
+                          {activeAnalysis.gapReport.groundingNote}
+                        </p>
+                      )}
                     </div>
 
                     <div className="shrink-0 flex md:flex-col items-center gap-2 md:pl-6 md:border-l md:border-slate-200/70">
@@ -835,6 +852,12 @@ export default function App() {
                     </button>
                   </div>
 
+                  {activeAnalysis.roadmapReport.groundingNote && (
+                    <div className="rounded-2xl bg-amber-50/85 border border-amber-200/80 px-4 py-2.5 text-xs text-amber-900">
+                      {activeAnalysis.roadmapReport.groundingNote}
+                    </div>
+                  )}
+
                   {activeAnalysis.roadmapReport.recommendedCapstoneProject && (
                     <section className="glass-panel-strong rounded-3xl p-5 sm:p-6 space-y-1.5">
                       <div className="text-xs font-semibold text-blue-700">
@@ -871,7 +894,9 @@ export default function App() {
 
                           <div className="pt-3 border-t border-slate-200/70 space-y-2 text-xs">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-semibold text-slate-500">Verified resource</span>
+                              <span className="font-semibold text-slate-500">
+                                {safeResourceUrl ? 'Verified resource' : 'Suggested topic / resource'}
+                              </span>
                               {safeResourceUrl ? (
                                 <a
                                   href={safeResourceUrl}
@@ -983,7 +1008,9 @@ export default function App() {
                 </div>
                 {allSources.length === 0 ? (
                   <p className="text-sm text-slate-600">
-                    Run an analysis to inspect the live Google Search citations grounding your recommendations.
+                    {activeAnalysis?.gapReport.groundingMode === 'standard_ai'
+                      ? 'This analysis ran in fast AI mode because the live Google Search grounding quota is temporarily exhausted on this API key. No web citations or URLs were fabricated. Run a fresh check once search quota is available.'
+                      : 'Run an analysis to inspect the live Google Search citations grounding your recommendations.'}
                   </p>
                 ) : (
                   <ul className="divide-y divide-slate-200/70">

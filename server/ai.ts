@@ -10,6 +10,9 @@ import type {
 // -----------------------------------------------------------------------------
 // Shared Server-Side Gemini Clients
 // -----------------------------------------------------------------------------
+// IMPORTANT: Disable hidden SDK-level retries (maxRetries: 0) on every call.
+// By default @google/genai silently retries 429s for ~32s PER MODEL before
+// throwing, which causes 65s+ browser timeouts instead of fast failover/errors.
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
@@ -23,17 +26,23 @@ const audioAi = new GoogleGenAI({
 });
 
 // Validated Gemini models from current platform catalog:
-// - Primary grounded research model: 'gemini-helium'
-// - Low-latency, quota-efficient model & fallback: 'gemini-3.5-flash-lite'
+// - Fast, low-latency, quota-friendly primary model: 'gemini-3.5-flash-lite'
+// - Secondary fallback model: 'gemini-helium'
 // - Audio transcription model (v1beta): 'gemini-3.5-transcribe'
-const PRIMARY_GROUNDED_MODEL = 'gemini-helium';
 const FAST_LIGHT_MODEL = 'gemini-3.5-flash-lite';
+const SECONDARY_MODEL = 'gemini-helium';
 const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 
-const REQUEST_TIMEOUT_MS = 45_000;
-const MIN_GAP_BETWEEN_REQUESTS_MS = 350;
-const MAX_CONCURRENT_GEMINI_CALLS = 2;
+const PER_ATTEMPT_TIMEOUT_MS = 18_000;
+const TOTAL_REQUEST_BUDGET_MS = 34_000;
+const SEARCH_ATTEMPT_TIMEOUT_MS = 12_000;
+const MIN_GAP_BETWEEN_REQUESTS_MS = 600;
+const MAX_CONCURRENT_GEMINI_CALLS = 1;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const SEARCH_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes when search-grounding quota hits 429
+
+const SEARCH_UNAVAILABLE_NOTE =
+  'Generated in fast AI mode because the live Google Search grounding quota is temporarily exhausted on this API key. No web citations or URLs were fabricated.';
 
 // -----------------------------------------------------------------------------
 // Structured AI Error Type
@@ -70,10 +79,12 @@ export class AiServiceError extends Error {
 }
 
 // -----------------------------------------------------------------------------
-// Concurrency Limiter, Rate Pacing & In-Flight Deduplication
+// Concurrency Limiter, Cooldowns, Rate Pacing & In-Flight Deduplication
 // -----------------------------------------------------------------------------
 let activeRequests = 0;
 let lastRequestStartedAt = 0;
+let searchGroundingCooldownUntil = 0;
+const modelCooldownUntil = new Map<string, number>();
 const waitQueue: Array<() => void> = [];
 const inFlightRequests = new Map<string, Promise<unknown>>();
 const responseCache = new Map<string, { value: unknown; expiresAt: number }>();
@@ -96,6 +107,26 @@ function releaseSlot(): void {
   activeRequests = Math.max(0, activeRequests - 1);
   const next = waitQueue.shift();
   if (next) next();
+}
+
+function isSearchGroundingAvailable(): boolean {
+  return Date.now() >= searchGroundingCooldownUntil;
+}
+
+function markSearchGroundingCooldown(seconds?: number): void {
+  const durationMs = seconds ? Math.min(5 * 60_000, Math.max(30_000, seconds * 1000)) : SEARCH_COOLDOWN_MS;
+  searchGroundingCooldownUntil = Math.max(searchGroundingCooldownUntil, Date.now() + durationMs);
+}
+
+function markModelCooldown(model: string, seconds?: number): void {
+  const durationMs = seconds ? Math.min(120_000, Math.max(10_000, seconds * 1000)) : 20_000;
+  modelCooldownUntil.set(model, Date.now() + durationMs);
+}
+
+function getOrderedAvailableModels(preferred: string[]): string[] {
+  const now = Date.now();
+  const ready = preferred.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  return ready.length > 0 ? ready : preferred;
 }
 
 function makeCacheKey(namespace: string, payload: unknown): string {
@@ -285,31 +316,6 @@ function classifyGeminiError(err: unknown): AiServiceError {
   });
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new AiServiceError({
-                message: 'The AI request took too long and timed out. Please retry.',
-                code: 'TIMEOUT',
-                status: 504,
-                retryable: true,
-              }),
-            ),
-          timeoutMs,
-        );
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
 function ensureApiKey(): void {
   if (!process.env.GEMINI_API_KEY?.trim()) {
     throw new AiServiceError({
@@ -321,57 +327,77 @@ function ensureApiKey(): void {
   }
 }
 
+/**
+ * Runs a Gemini call with:
+ * - maxRetries: 0 at SDK level (no 32s hidden SDK hangs!)
+ * - Per-attempt and total wall-clock deadlines strictly below browser timeout
+ * - Per-model cooldown tracking so rate-limited models fail fast
+ * - Backoff sleeps executed OUTSIDE the concurrency slot
+ */
 async function callGeminiWithPolicy<T>(params: {
   models: string[];
-  invoke: (model: string) => Promise<T>;
+  invoke: (model: string, requestOptions: { timeout: number; maxRetries: number }) => Promise<T>;
   maxRetriesPerModel?: number;
-  timeoutMs?: number;
+  perAttemptTimeoutMs?: number;
+  totalBudgetMs?: number;
+  trackModelCooldown?: boolean;
 }): Promise<T> {
   ensureApiKey();
-  const maxRetries = params.maxRetriesPerModel ?? 1;
-  const timeoutMs = params.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const maxRetries = params.maxRetriesPerModel ?? 0;
+  const perAttemptMs = params.perAttemptTimeoutMs ?? PER_ATTEMPT_TIMEOUT_MS;
+  const deadline = Date.now() + (params.totalBudgetMs ?? TOTAL_REQUEST_BUDGET_MS);
+  const modelsToTry = getOrderedAvailableModels(params.models);
   let lastError: AiServiceError | null = null;
 
-  for (let mIdx = 0; mIdx < params.models.length; mIdx++) {
-    const model = params.models[mIdx];
-    const hasFallbackModel = mIdx < params.models.length - 1;
+  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+    const model = modelsToTry[mIdx];
+    const hasFallbackModel = mIdx < modelsToTry.length - 1;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs < 2_500) {
+        throw (
+          lastError ||
+          new AiServiceError({
+            message: 'The AI request took too long and timed out. Please retry this step.',
+            code: 'TIMEOUT',
+            status: 504,
+            retryable: true,
+          })
+        );
+      }
+
+      const timeout = Math.min(perAttemptMs, remainingMs);
       let sleepMs = 0;
-      let shouldBreakModel = false;
+      let shouldSwitchModel = false;
+
       await acquireSlot();
       try {
-        return await withTimeout(params.invoke(model), timeoutMs);
+        return await params.invoke(model, { timeout, maxRetries: 0 });
       } catch (err) {
         const classified = classifyGeminiError(err);
         lastError = classified;
 
-        // Non-retryable key/daily-quota errors fail fast (no wasted retries).
         if (!classified.retryable) {
           throw classified;
         }
 
-        // On rate limit with a fallback model available, switch model immediately
-        // instead of stalling on the same rate-limited model.
-        if (classified.code === 'RATE_LIMITED' && hasFallbackModel) {
-          shouldBreakModel = true;
-        } else if (attempt < maxRetries) {
-          const serverWaitMs = classified.retryAfterSeconds
-            ? Math.min(10_000, classified.retryAfterSeconds * 1000)
-            : 0;
-          const backoffMs = Math.min(8_000, 1_500 * 2 ** attempt) + Math.floor(Math.random() * 450);
-          sleepMs = Math.max(serverWaitMs, backoffMs);
+        if (classified.code === 'RATE_LIMITED' && params.trackModelCooldown !== false) {
+          markModelCooldown(model, classified.retryAfterSeconds);
+        }
+
+        if ((classified.code === 'RATE_LIMITED' || classified.code === 'TIMEOUT') && hasFallbackModel) {
+          shouldSwitchModel = true;
+        } else if (attempt < maxRetries && deadline - Date.now() > 4_000) {
+          const waitMs = Math.min(4_000, 1_200 * 2 ** attempt) + Math.floor(Math.random() * 350);
+          sleepMs = Math.min(waitMs, Math.max(0, deadline - Date.now() - 2_500));
         }
       } finally {
         releaseSlot();
       }
 
-      if (shouldBreakModel) {
-        break;
-      }
-      if (sleepMs > 0) {
-        await sleep(sleepMs);
-      }
+      if (shouldSwitchModel) break;
+      if (sleepMs > 0) await sleep(sleepMs);
     }
   }
 
@@ -462,7 +488,6 @@ function parseJsonObject<T>(rawText: string): T {
   try {
     return JSON.parse(slice) as T;
   } catch {
-    // Minimal safe repair for trailing commas before closing braces/brackets
     const repaired = slice.replace(/,\s*([}\]])/g, '$1');
     try {
       return JSON.parse(repaired) as T;
@@ -482,61 +507,150 @@ function compactCv(cvText: string, maxChars: number): string {
 }
 
 // -----------------------------------------------------------------------------
-// Agent 1: Skill-Gap & CV Research Analyst (Google Search Grounded)
+// Agent 1: Skill-Gap & CV Research Analyst
+// Tries live Google Search grounding first (fail-fast in ~115ms on 429).
+// If search-grounding quota is temporarily exhausted on this API key, honestly
+// falls back to fast structured Gemini analysis with NO fabricated URLs.
 // -----------------------------------------------------------------------------
 export async function runAgent1SkillGap(params: {
   cvText: string;
   targetGoal: string;
   forceRefresh?: boolean;
 }): Promise<GapReport> {
-  const trimmedCv = compactCv(params.cvText, 6500);
+  const trimmedCv = compactCv(params.cvText, 4800);
   const goal = params.targetGoal.trim();
   const cacheKey = makeCacheKey('agent1', { cv: trimmedCv, goal: goal.toLowerCase() });
 
   return runDeduplicated(
     cacheKey,
     async () => {
-      const prompt = `
+      const groundedPrompt = `
 You are Agent 1 (Career & CV Skill-Gap Research Analyst) in TaleemPath AI.
-Use Google Search to verify current eligibility criteria, hiring benchmarks, and core competencies for the Target Goal (especially relevant for Pakistani and international candidates when scholarships or remote roles apply).
-Analyze the ACTUAL uploaded CV below strictly against verified real-world criteria. Never fabricate degrees, projects, deadlines, or metrics.
+Use Google Search to verify current hiring benchmarks and eligibility criteria for the Target Goal.
+Analyze the ACTUAL CV below strictly against verified criteria. Never fabricate degrees, projects, deadlines, or metrics.
 
-TARGET GOAL:
-${goal}
+TARGET GOAL: ${goal}
 
 CANDIDATE CV:
 ${trimmedCv}
 
-Return ONLY a valid JSON object:
+Return ONLY valid JSON:
 {
-  "candidateSummary": "2 concise sentences strictly summarizing the candidate's degree, level, and domain from the CV.",
+  "candidateSummary": "2 concise sentences strictly summarizing the candidate's degree, level, and domain.",
   "matchScore": 72,
-  "marketContext": "1-2 concise sentences summarizing verified current requirements or hiring trends from your search.",
+  "marketContext": "1-2 concise sentences summarizing verified current requirements from your search.",
   "existingStrengths": ["strength 1 from CV", "strength 2 from CV", "strength 3 from CV"],
-  "missingSkills": ["verified missing skill/requirement 1", "missing skill 2", "missing skill 3", "missing skill 4"],
+  "missingSkills": ["missing skill 1", "missing skill 2", "missing skill 3", "missing skill 4"],
   "cvWeaknesses": ["concrete CV improvement 1", "CV improvement 2", "CV improvement 3"],
-  "actionableTip": "One high-impact, realistic next step tailored to this exact candidate."
+  "actionableTip": "One high-impact realistic next step tailored to this exact candidate."
 }`;
 
-      const interaction = await callGeminiWithPolicy({
-        models: [PRIMARY_GROUNDED_MODEL, FAST_LIGHT_MODEL],
-        maxRetriesPerModel: 1,
-        invoke: (model) =>
-          ai.interactions.create({
-            model,
-            input: prompt,
-            tools: [{ type: 'google_search' }],
-            generation_config: {
-              thinking_level: model === FAST_LIGHT_MODEL ? 'minimal' : 'low',
-            },
-            store: false,
-          }),
-      });
+      let rawText = '';
+      let verifiedSources: GroundedSource[] = [];
+      let groundingMode: 'google_search' | 'standard_ai' = 'google_search';
+      let groundingNote: string | undefined;
 
-      const rawText = interaction.output_text || '';
-      const verifiedSources = extractGroundedSources(interaction.steps);
+      // Attempt 1: Live Google Search grounding (fast fail if quota is exhausted)
+      if (isSearchGroundingAvailable()) {
+        try {
+          const interaction = await callGeminiWithPolicy({
+            models: [FAST_LIGHT_MODEL],
+            perAttemptTimeoutMs: SEARCH_ATTEMPT_TIMEOUT_MS,
+            totalBudgetMs: SEARCH_ATTEMPT_TIMEOUT_MS + 1_000,
+            trackModelCooldown: false, // 429 may be search-tool quota, not model quota!
+            invoke: (model, reqOpts) =>
+              ai.interactions.create(
+                {
+                  model,
+                  input: groundedPrompt,
+                  tools: [{ type: 'google_search' }],
+                  generation_config: { thinking_level: 'minimal' },
+                  store: false,
+                },
+                reqOpts,
+              ),
+          });
+          rawText = interaction.output_text || '';
+          verifiedSources = extractGroundedSources(interaction.steps);
+        } catch (err) {
+          const classified = classifyGeminiError(err);
+          if (classified.code === 'RATE_LIMITED' || classified.code === 'QUOTA_EXHAUSTED') {
+            markSearchGroundingCooldown(classified.retryAfterSeconds);
+            groundingMode = 'standard_ai';
+            groundingNote = SEARCH_UNAVAILABLE_NOTE;
+          } else if (classified.code === 'INVALID_API_KEY' || classified.code === 'MISSING_API_KEY') {
+            throw classified;
+          } else {
+            groundingMode = 'standard_ai';
+            groundingNote = SEARCH_UNAVAILABLE_NOTE;
+          }
+        }
+      } else {
+        groundingMode = 'standard_ai';
+        groundingNote = SEARCH_UNAVAILABLE_NOTE;
+      }
+
+      // Attempt 2 (only if search grounding was throttled/unavailable): Fast structured AI analysis
+      if (!rawText) {
+        const standardPrompt = `
+You are Agent 1 (Career & CV Skill-Gap Analyst) in TaleemPath AI.
+Analyze the ACTUAL uploaded CV below carefully against well-established industry/scholarship standards for the Target Goal.
+Strict honesty rules: never fabricate degrees, projects, live job deadlines, URLs, or fake citations.
+
+TARGET GOAL: ${goal}
+
+CANDIDATE CV:
+${trimmedCv}
+
+Return ONLY valid JSON matching the schema.`;
+
+        const interaction = await callGeminiWithPolicy({
+          models: [FAST_LIGHT_MODEL, SECONDARY_MODEL],
+          perAttemptTimeoutMs: PER_ATTEMPT_TIMEOUT_MS,
+          totalBudgetMs: TOTAL_REQUEST_BUDGET_MS,
+          invoke: (model, reqOpts) =>
+            ai.interactions.create(
+              {
+                model,
+                input: standardPrompt,
+                generation_config: { thinking_level: 'minimal' },
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      candidateSummary: { type: 'string' },
+                      matchScore: { type: 'integer' },
+                      marketContext: { type: 'string' },
+                      existingStrengths: { type: 'array', items: { type: 'string' } },
+                      missingSkills: { type: 'array', items: { type: 'string' } },
+                      cvWeaknesses: { type: 'array', items: { type: 'string' } },
+                      actionableTip: { type: 'string' },
+                    },
+                    required: [
+                      'candidateSummary',
+                      'matchScore',
+                      'marketContext',
+                      'existingStrengths',
+                      'missingSkills',
+                      'cvWeaknesses',
+                      'actionableTip',
+                    ],
+                  },
+                },
+                store: false,
+              },
+              reqOpts,
+            ),
+        });
+        rawText = interaction.output_text || '';
+        verifiedSources = [];
+        groundingMode = 'standard_ai';
+        groundingNote = SEARCH_UNAVAILABLE_NOTE;
+      }
+
       const parsed = parseJsonObject<Partial<GapReport>>(rawText);
-
       const rawScore = Number(parsed.matchScore);
       const clampedScore = Number.isFinite(rawScore)
         ? Math.max(10, Math.min(98, Math.round(rawScore)))
@@ -549,7 +663,7 @@ Return ONLY a valid JSON object:
         matchScore: clampedScore,
         marketContext: String(
           parsed.marketContext ||
-            'Benchmarked against current verified industry and scholarship requirements.',
+            'Evaluated against standard industry and scholarship competencies for this target.',
         ),
         existingStrengths: Array.isArray(parsed.existingStrengths)
           ? parsed.existingStrengths.map(String).slice(0, 8)
@@ -562,9 +676,11 @@ Return ONLY a valid JSON object:
           : [],
         actionableTip: String(
           parsed.actionableTip ||
-            'Align your top portfolio projects directly with the verified role requirements.',
+            'Align your top portfolio projects directly with the core role requirements.',
         ),
         verifiedSources,
+        groundingMode,
+        groundingNote,
       };
     },
     { useCache: !params.forceRefresh },
@@ -572,7 +688,9 @@ Return ONLY a valid JSON object:
 }
 
 // -----------------------------------------------------------------------------
-// Agent 2: Verified 8-Week Roadmap Architect (Google Search Grounded)
+// Agent 2: Verified 8-Week Roadmap Architect
+// Tries Google Search grounding when quota is available; falls back honestly
+// without fabricating URLs if search-grounding quota is temporarily exhausted.
 // -----------------------------------------------------------------------------
 export async function runAgent2Roadmap(params: {
   cvText: string;
@@ -581,7 +699,7 @@ export async function runAgent2Roadmap(params: {
   forceRefresh?: boolean;
 }): Promise<RoadmapReport> {
   const goal = params.targetGoal.trim();
-  const cvExcerpt = compactCv(params.cvText, 2400);
+  const cvExcerpt = compactCv(params.cvText, 1800);
   const cacheKey = makeCacheKey('agent2', {
     goal: goal.toLowerCase(),
     gaps: params.gapReport.missingSkills,
@@ -597,96 +715,159 @@ export async function runAgent2Roadmap(params: {
         .map((s) => `- ${s.title}: ${s.url}`)
         .join('\n');
 
-      const prompt = `
+      const baseContext = `
+TARGET GOAL: ${goal}
+CANDIDATE SUMMARY: ${params.gapReport.candidateSummary}
+STRENGTHS: ${params.gapReport.existingStrengths.join('; ')}
+MISSING SKILLS: ${params.gapReport.missingSkills.join('; ')}
+CV FIXES: ${params.gapReport.cvWeaknesses.join('; ')}
+CV EXCERPT: ${cvExcerpt}`;
+
+      let rawText = '';
+      let freshSources: GroundedSource[] = [];
+      let groundingMode: 'google_search' | 'standard_ai' = 'google_search';
+      let groundingNote: string | undefined;
+
+      if (isSearchGroundingAvailable()) {
+        const groundedPrompt = `
 You are Agent 2 (Verified Career & Scholarship Roadmap Architect) in TaleemPath AI.
-Use Google Search to verify REAL, CURRENT, official learning resources, docs, scholarship portals, and free courses that close this candidate's exact skill gaps.
-Only include real URLs returned by Google Search or from the verified sources below. Never fabricate URLs, course titles, or deadlines.
+Use Google Search to find REAL, CURRENT official learning docs, scholarship portals, and free courses for this candidate.
+Only include URLs returned by Google Search or from the verified sources below. Never fabricate URLs or deadlines.
+${baseContext}
+VERIFIED SOURCES ALREADY FOUND:
+${existingCitations || '(Search for official sources)'}
 
-TARGET GOAL:
-${goal}
-
-AGENT 1 VERIFIED SKILL-GAP SUMMARY:
-- Summary: ${params.gapReport.candidateSummary}
-- Strengths: ${params.gapReport.existingStrengths.join('; ')}
-- Missing Skills: ${params.gapReport.missingSkills.join('; ')}
-- CV Fixes: ${params.gapReport.cvWeaknesses.join('; ')}
-- Market Context: ${params.gapReport.marketContext}
-
-VERIFIED SOURCES ALREADY FOUND BY AGENT 1:
-${existingCitations || '(None yet — verify official sources via search)'}
-
-CANDIDATE CV EXCERPT:
-${cvExcerpt}
-
-Return ONLY a valid JSON object:
+Return ONLY valid JSON:
 {
   "roadmapTitle": "8-Week Action Plan for ...",
-  "overview": "2 concise sentences explaining why this sequence fits the candidate.",
+  "overview": "2 concise sentences.",
   "weeks": [
-    {
-      "period": "Weeks 1 - 2",
-      "focus": "Clear milestone title",
-      "tasks": ["Concrete task 1", "Concrete task 2", "Concrete task 3"],
-      "freeResource": "Verified resource name",
-      "resourceUrl": "https://verified-url",
-      "deliverable": "Tangible artifact by end of Week 2",
-      "verificationNote": "Brief note on requirement satisfied"
-    },
-    {
-      "period": "Weeks 3 - 4",
-      "focus": "Clear milestone title",
-      "tasks": ["Concrete task 1", "Concrete task 2", "Concrete task 3"],
-      "freeResource": "Verified resource name",
-      "resourceUrl": "https://verified-url",
-      "deliverable": "Tangible artifact by end of Week 4",
-      "verificationNote": "Brief note"
-    },
-    {
-      "period": "Weeks 5 - 6",
-      "focus": "Clear milestone title",
-      "tasks": ["Concrete task 1", "Concrete task 2", "Concrete task 3"],
-      "freeResource": "Verified resource name",
-      "resourceUrl": "https://verified-url",
-      "deliverable": "Tangible artifact by end of Week 6",
-      "verificationNote": "Brief note"
-    },
-    {
-      "period": "Weeks 7 - 8",
-      "focus": "Clear milestone title",
-      "tasks": ["Concrete task 1", "Concrete task 2", "Concrete task 3"],
-      "freeResource": "Verified resource name",
-      "resourceUrl": "https://verified-url",
-      "deliverable": "Tangible artifact by end of Week 8",
-      "verificationNote": "Brief note"
-    }
+    { "period": "Weeks 1 - 2", "focus": "Milestone", "tasks": ["task 1", "task 2", "task 3"], "freeResource": "Verified resource", "resourceUrl": "https://verified-url", "deliverable": "Tangible artifact" },
+    { "period": "Weeks 3 - 4", "focus": "Milestone", "tasks": ["task 1", "task 2", "task 3"], "freeResource": "Verified resource", "resourceUrl": "https://verified-url", "deliverable": "Tangible artifact" },
+    { "period": "Weeks 5 - 6", "focus": "Milestone", "tasks": ["task 1", "task 2", "task 3"], "freeResource": "Verified resource", "resourceUrl": "https://verified-url", "deliverable": "Tangible artifact" },
+    { "period": "Weeks 7 - 8", "focus": "Milestone", "tasks": ["task 1", "task 2", "task 3"], "freeResource": "Verified resource", "resourceUrl": "https://verified-url", "deliverable": "Tangible artifact" }
   ],
-  "recommendedCapstoneProject": "Concrete portfolio capstone bridging existing skills and target goal.",
-  "recommendedCertifications": [
-    { "name": "Verified credential or exam", "provider": "Official organization", "url": "https://official-url" }
-  ]
+  "recommendedCapstoneProject": "Concrete portfolio capstone.",
+  "recommendedCertifications": [{ "name": "Credential name", "provider": "Official organization", "url": "https://official-url" }]
 }`;
 
-      const interaction = await callGeminiWithPolicy({
-        models: [FAST_LIGHT_MODEL, PRIMARY_GROUNDED_MODEL],
-        maxRetriesPerModel: 1,
-        invoke: (model) =>
-          ai.interactions.create({
-            model,
-            input: prompt,
-            tools: [{ type: 'google_search' }],
-            generation_config: {
-              thinking_level: model === FAST_LIGHT_MODEL ? 'minimal' : 'low',
-            },
-            store: false,
-          }),
-      });
+        try {
+          const interaction = await callGeminiWithPolicy({
+            models: [FAST_LIGHT_MODEL],
+            perAttemptTimeoutMs: SEARCH_ATTEMPT_TIMEOUT_MS,
+            totalBudgetMs: SEARCH_ATTEMPT_TIMEOUT_MS + 1_000,
+            trackModelCooldown: false,
+            invoke: (model, reqOpts) =>
+              ai.interactions.create(
+                {
+                  model,
+                  input: groundedPrompt,
+                  tools: [{ type: 'google_search' }],
+                  generation_config: { thinking_level: 'minimal' },
+                  store: false,
+                },
+                reqOpts,
+              ),
+          });
+          rawText = interaction.output_text || '';
+          freshSources = extractGroundedSources(interaction.steps);
+        } catch (err) {
+          const classified = classifyGeminiError(err);
+          if (classified.code === 'RATE_LIMITED' || classified.code === 'QUOTA_EXHAUSTED') {
+            markSearchGroundingCooldown(classified.retryAfterSeconds);
+          } else if (classified.code === 'INVALID_API_KEY' || classified.code === 'MISSING_API_KEY') {
+            throw classified;
+          }
+          groundingMode = 'standard_ai';
+          groundingNote = SEARCH_UNAVAILABLE_NOTE;
+        }
+      } else {
+        groundingMode = 'standard_ai';
+        groundingNote = SEARCH_UNAVAILABLE_NOTE;
+      }
 
-      const rawText = interaction.output_text || '';
-      const freshSources = extractGroundedSources(interaction.steps);
+      if (!rawText) {
+        const standardPrompt = `
+You are Agent 2 (Career & Scholarship Roadmap Architect) in TaleemPath AI.
+Build a practical, realistic 8-week learning and portfolio roadmap (4 two-week phases, 3 concise tasks per phase) closing the candidate's exact skill gaps.
+Strict honesty rule: live web search is temporarily unavailable, so DO NOT invent any URLs. Set resourceUrl and url to "" (empty string) and name real well-known topics/platforms (e.g., Official Python Documentation, FastAPI Tutorial, Docker Docs) without fabricating links or deadlines.
+${baseContext}
+
+Return ONLY valid JSON matching the schema.`;
+
+        const interaction = await callGeminiWithPolicy({
+          models: [FAST_LIGHT_MODEL, SECONDARY_MODEL],
+          perAttemptTimeoutMs: PER_ATTEMPT_TIMEOUT_MS,
+          totalBudgetMs: TOTAL_REQUEST_BUDGET_MS,
+          invoke: (model, reqOpts) =>
+            ai.interactions.create(
+              {
+                model,
+                input: standardPrompt,
+                generation_config: { thinking_level: 'minimal' },
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      roadmapTitle: { type: 'string' },
+                      overview: { type: 'string' },
+                      weeks: {
+                        type: 'array',
+                        items: {
+                          type: 'object',
+                          properties: {
+                            period: { type: 'string' },
+                            focus: { type: 'string' },
+                            tasks: { type: 'array', items: { type: 'string' } },
+                            freeResource: { type: 'string' },
+                            resourceUrl: { type: 'string' },
+                            deliverable: { type: 'string' },
+                          },
+                          required: ['period', 'focus', 'tasks', 'freeResource', 'deliverable'],
+                        },
+                      },
+                      recommendedCapstoneProject: { type: 'string' },
+                      recommendedCertifications: {
+                        type: 'array',
+                        items: {
+                          type: 'object',
+                          properties: {
+                            name: { type: 'string' },
+                            provider: { type: 'string' },
+                            url: { type: 'string' },
+                          },
+                          required: ['name', 'provider'],
+                        },
+                      },
+                    },
+                    required: [
+                      'roadmapTitle',
+                      'overview',
+                      'weeks',
+                      'recommendedCapstoneProject',
+                      'recommendedCertifications',
+                    ],
+                  },
+                },
+                store: false,
+              },
+              reqOpts,
+            ),
+        });
+        rawText = interaction.output_text || '';
+        groundingMode = 'standard_ai';
+        groundingNote = SEARCH_UNAVAILABLE_NOTE;
+      }
+
       const mergedSources = [...freshSources, ...params.gapReport.verifiedSources].filter(
         (src, idx, arr) => arr.findIndex((x) => x.url === src.url) === idx,
       );
       const parsed = parseJsonObject<Partial<RoadmapReport>>(rawText);
+
+      // In standard_ai fallback mode, drop any URLs to guarantee zero fabricated links.
+      const allowUrls = groundingMode === 'google_search';
 
       const weeks = Array.isArray(parsed.weeks)
         ? parsed.weeks.slice(0, 6).map((w) => ({
@@ -694,7 +875,7 @@ Return ONLY a valid JSON object:
             focus: String(w.focus || 'Skill Development'),
             tasks: Array.isArray(w.tasks) ? w.tasks.map(String).slice(0, 5) : [],
             freeResource: String(w.freeResource || 'Official Documentation'),
-            resourceUrl: sanitizeHttpUrl(w.resourceUrl),
+            resourceUrl: allowUrls ? sanitizeHttpUrl(w.resourceUrl) : undefined,
             deliverable: String(w.deliverable || 'Completed milestone artifact'),
             verificationNote: w.verificationNote ? String(w.verificationNote) : undefined,
           }))
@@ -704,7 +885,7 @@ Return ONLY a valid JSON object:
         ? parsed.recommendedCertifications.slice(0, 5).map((c) => ({
             name: String(c.name || ''),
             provider: String(c.provider || ''),
-            url: sanitizeHttpUrl(c.url),
+            url: allowUrls ? sanitizeHttpUrl(c.url) : undefined,
           }))
         : [];
 
@@ -718,6 +899,8 @@ Return ONLY a valid JSON object:
         recommendedCapstoneProject: String(parsed.recommendedCapstoneProject || ''),
         recommendedCertifications,
         verifiedSources: mergedSources.slice(0, 12),
+        groundingMode,
+        groundingNote,
       };
     },
     { useCache: !params.forceRefresh },
@@ -725,7 +908,7 @@ Return ONLY a valid JSON object:
 }
 
 // -----------------------------------------------------------------------------
-// Agent 3A: Generate Tailored Spoken Mock Interview Questions (Quota-Efficient)
+// Agent 3A: Generate Tailored Spoken Mock Interview Questions
 // -----------------------------------------------------------------------------
 export async function runAgent3GenerateQuestions(params: {
   cvText: string;
@@ -733,7 +916,7 @@ export async function runAgent3GenerateQuestions(params: {
   gapReport: GapReport;
   forceRefresh?: boolean;
 }): Promise<Array<{ question: string; category: string; focus: string }>> {
-  const cvExcerpt = compactCv(params.cvText, 3600);
+  const cvExcerpt = compactCv(params.cvText, 2600);
   const goal = params.targetGoal.trim();
   const cacheKey = makeCacheKey('agent3q', {
     goal: goal.toLowerCase(),
@@ -768,39 +951,41 @@ Return ONLY valid JSON:
 }`;
 
       const interaction = await callGeminiWithPolicy({
-        models: [FAST_LIGHT_MODEL, PRIMARY_GROUNDED_MODEL],
-        maxRetriesPerModel: 1,
-        invoke: (model) =>
-          ai.interactions.create({
-            model,
-            input: prompt,
-            generation_config: {
-              thinking_level: model === FAST_LIGHT_MODEL ? 'minimal' : 'low',
-            },
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: {
-                type: 'object',
-                properties: {
-                  questions: {
-                    type: 'array',
-                    items: {
-                      type: 'object',
-                      properties: {
-                        question: { type: 'string' },
-                        category: { type: 'string' },
-                        focus: { type: 'string' },
+        models: [FAST_LIGHT_MODEL, SECONDARY_MODEL],
+        perAttemptTimeoutMs: PER_ATTEMPT_TIMEOUT_MS,
+        totalBudgetMs: TOTAL_REQUEST_BUDGET_MS,
+        invoke: (model, reqOpts) =>
+          ai.interactions.create(
+            {
+              model,
+              input: prompt,
+              generation_config: { thinking_level: 'minimal' },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: {
+                  type: 'object',
+                  properties: {
+                    questions: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          question: { type: 'string' },
+                          category: { type: 'string' },
+                          focus: { type: 'string' },
+                        },
+                        required: ['question', 'category', 'focus'],
                       },
-                      required: ['question', 'category', 'focus'],
                     },
                   },
+                  required: ['questions'],
                 },
-                required: ['questions'],
               },
+              store: false,
             },
-            store: false,
-          }),
+            reqOpts,
+          ),
       });
 
       const parsed = parseJsonObject<{
@@ -827,7 +1012,7 @@ Return ONLY valid JSON:
 }
 
 // -----------------------------------------------------------------------------
-// Agent 3B: Evaluate Spoken Interview Answer (Quota-Efficient)
+// Agent 3B: Evaluate Spoken Interview Answer
 // -----------------------------------------------------------------------------
 export async function runAgent3EvaluateAnswer(params: {
   question: string;
@@ -841,8 +1026,8 @@ The candidate answered the following question (possibly via live speech-to-text,
 
 TARGET GOAL: ${params.targetGoal}
 INTERVIEW QUESTION: ${params.question}
-CANDIDATE ANSWER: ${params.answer.slice(0, 4000)}
-CANDIDATE CV CONTEXT: ${compactCv(params.cvText, 1800)}
+CANDIDATE ANSWER: ${params.answer.slice(0, 3500)}
+CANDIDATE CV CONTEXT: ${compactCv(params.cvText, 1500)}
 
 Return ONLY valid JSON:
 {
@@ -855,40 +1040,42 @@ Return ONLY valid JSON:
 }`;
 
   const interaction = await callGeminiWithPolicy({
-    models: [FAST_LIGHT_MODEL, PRIMARY_GROUNDED_MODEL],
-    maxRetriesPerModel: 1,
-    invoke: (model) =>
-      ai.interactions.create({
-        model,
-        input: prompt,
-        generation_config: {
-          thinking_level: model === FAST_LIGHT_MODEL ? 'minimal' : 'low',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              score: { type: 'integer' },
-              verdict: { type: 'string' },
-              strengths: { type: 'array', items: { type: 'string' } },
-              improvements: { type: 'array', items: { type: 'string' } },
-              feedback: { type: 'string' },
-              sampleBetterAnswer: { type: 'string' },
+    models: [FAST_LIGHT_MODEL, SECONDARY_MODEL],
+    perAttemptTimeoutMs: PER_ATTEMPT_TIMEOUT_MS,
+    totalBudgetMs: TOTAL_REQUEST_BUDGET_MS,
+    invoke: (model, reqOpts) =>
+      ai.interactions.create(
+        {
+          model,
+          input: prompt,
+          generation_config: { thinking_level: 'minimal' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                score: { type: 'integer' },
+                verdict: { type: 'string' },
+                strengths: { type: 'array', items: { type: 'string' } },
+                improvements: { type: 'array', items: { type: 'string' } },
+                feedback: { type: 'string' },
+                sampleBetterAnswer: { type: 'string' },
+              },
+              required: [
+                'score',
+                'verdict',
+                'strengths',
+                'improvements',
+                'feedback',
+                'sampleBetterAnswer',
+              ],
             },
-            required: [
-              'score',
-              'verdict',
-              'strengths',
-              'improvements',
-              'feedback',
-              'sampleBetterAnswer',
-            ],
           },
+          store: false,
         },
-        store: false,
-      }),
+        reqOpts,
+      ),
   });
 
   const parsed = parseJsonObject<Partial<InterviewEvaluation>>(interaction.output_text || '{}');
@@ -920,24 +1107,27 @@ export async function transcribeAudioClip(base64Audio: string, mimeType: string)
   const safeMime = mimeType.split(';')[0].trim() || 'audio/webm';
   const interaction = await callGeminiWithPolicy({
     models: [TRANSCRIBE_MODEL],
-    maxRetriesPerModel: 1,
-    timeoutMs: 35_000,
-    invoke: (model) =>
-      audioAi.interactions.create({
-        model,
-        input: [
-          {
-            type: 'audio',
-            data: base64Audio,
-            mime_type: safeMime,
-          },
-          {
-            type: 'text',
-            text: 'Transcribe this spoken interview answer accurately into clean English text. Return only the transcript.',
-          },
-        ],
-        store: false,
-      }),
+    perAttemptTimeoutMs: 25_000,
+    totalBudgetMs: 30_000,
+    invoke: (model, reqOpts) =>
+      audioAi.interactions.create(
+        {
+          model,
+          input: [
+            {
+              type: 'audio',
+              data: base64Audio,
+              mime_type: safeMime,
+            },
+            {
+              type: 'text',
+              text: 'Transcribe this spoken interview answer accurately into clean English text. Return only the transcript.',
+            },
+          ],
+          store: false,
+        },
+        reqOpts,
+      ),
   });
   return (interaction.output_text || '').trim();
 }

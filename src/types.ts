@@ -21,6 +21,8 @@ export interface GapReport {
   cvWeaknesses: string[];
   actionableTip: string;
   verifiedSources: GroundedSource[];
+  groundingMode?: 'google_search' | 'standard_ai';
+  groundingNote?: string;
 }
 
 export interface RoadmapWeek {
@@ -40,6 +42,8 @@ export interface RoadmapReport {
   recommendedCapstoneProject: string;
   recommendedCertifications: Array<{ name: string; provider: string; url?: string }>;
   verifiedSources: GroundedSource[];
+  groundingMode?: 'google_search' | 'standard_ai';
+  groundingNote?: string;
 }
 
 export interface InterviewQuestion {
