@@ -317,7 +317,7 @@ function classifyGeminiError(err: unknown): AiServiceError {
   }
 
   return new AiServiceError({
-    message: rawMsg && rawMsg.length < 220 ? rawMsg : 'AI service request failed. Please retry.',
+    message: 'The AI service encountered a temporary error. Please retry this step.',
     code: 'UPSTREAM_ERROR',
     status: 502,
     retryable: true,
@@ -394,7 +394,12 @@ async function callGeminiWithPolicy<T>(params: {
           markModelCooldown(model, classified.retryAfterSeconds);
         }
 
-        if ((classified.code === 'RATE_LIMITED' || classified.code === 'TIMEOUT') && hasFallbackModel) {
+        if (
+          (classified.code === 'RATE_LIMITED' ||
+            classified.code === 'TIMEOUT' ||
+            classified.code === 'UPSTREAM_ERROR') &&
+          hasFallbackModel
+        ) {
           shouldSwitchModel = true;
         } else if (attempt < maxRetries && deadline - Date.now() > 4_000) {
           const waitMs = Math.min(4_000, 1_200 * 2 ** attempt) + Math.floor(Math.random() * 350);

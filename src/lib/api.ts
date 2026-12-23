@@ -165,15 +165,25 @@ export const api = {
     });
   },
 
-  runSkillGap: (cvText: string, cvFilename: string, targetGoal: string, forceRefresh = false) =>
+  runSkillGap: (
+    cvText: string,
+    cvFilename: string,
+    targetGoal: string,
+    forceRefresh = false,
+    upgradeAnalysisId?: string,
+  ) =>
     request<{
       analysisId: string;
       gapReport: GapReport;
       analysis: SavedAnalysis;
       reusedFromCache?: boolean;
+      upgraded?: boolean;
+      retryAfterSeconds?: number;
+      groundingFallbackReason?: string;
+      groundingNote?: string;
     }>('/api/pipeline/analyze', {
       method: 'POST',
-      body: JSON.stringify({ cvText, cvFilename, targetGoal, forceRefresh }),
+      body: JSON.stringify({ cvText, cvFilename, targetGoal, forceRefresh, upgradeAnalysisId }),
       timeoutMs: 50_000,
     }),
 

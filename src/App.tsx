@@ -5,6 +5,8 @@ import {
   Award,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileText,
   Globe2,
@@ -26,6 +28,7 @@ import {
   PipelineTracker,
   type AgentStageCacheFlags,
   type AgentStageErrors,
+  type AgentStageNotes,
 } from './components/PipelineTracker';
 import { SidebarControls } from './components/SidebarControls';
 import { api, ApiError, setAuthToken } from './lib/api';
@@ -116,6 +119,31 @@ function safeExternalUrl(url?: string): string | undefined {
   }
 }
 
+const AGENT2_RETRY_DELAYS_MS = [3_000, 7_000];
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function isRetryableAgent2Error(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.code === 'QUOTA_EXHAUSTED' || err.code === 'INVALID_API_KEY' || err.code === 'MISSING_API_KEY') {
+    return false;
+  }
+  if (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 404) {
+    return false;
+  }
+  return (
+    err.status === 503 ||
+    err.status === 429 ||
+    err.status === 502 ||
+    err.status === 504 ||
+    err.code === 'UPSTREAM_ERROR' ||
+    err.code === 'RATE_LIMITED' ||
+    err.code === 'TIMEOUT'
+  );
+}
+
 export default function App() {
   const [user, setUser] = useState<PublicUser | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('analysis');
@@ -134,10 +162,15 @@ export default function App() {
   const [agent2Status, setAgent2Status] = useState<AgentStageStatus>('pending');
   const [agent3Status, setAgent3Status] = useState<AgentStageStatus>('pending');
   const [agentErrors, setAgentErrors] = useState<AgentStageErrors>({});
+  const [agentNotes, setAgentNotes] = useState<AgentStageNotes>({});
   const [reusedFlags, setReusedFlags] = useState<AgentStageCacheFlags>({});
   const [activeAnalysis, setActiveAnalysis] = useState<SavedAnalysis | null>(null);
   const [regeneratingRoadmap, setRegeneratingRoadmap] = useState(false);
   const [regeneratingQs, setRegeneratingQs] = useState(false);
+  const [groundingDetailsOpen, setGroundingDetailsOpen] = useState(false);
+  const [retryingLiveSearch, setRetryingLiveSearch] = useState(false);
+  const [searchCooldownSec, setSearchCooldownSec] = useState(0);
+  const [searchRetryFeedback, setSearchRetryFeedback] = useState('');
 
   // Saved history & feedback
   const [historyList, setHistoryList] = useState<AnalysisSummary[]>([]);
@@ -185,6 +218,14 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [retryCountdown]);
 
+  useEffect(() => {
+    if (searchCooldownSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setSearchCooldownSec((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [searchCooldownSec]);
+
   const finalTargetGoal =
     goalPreset === 'Custom Target'
       ? customGoal.trim() || 'Custom Career Goal'
@@ -224,7 +265,10 @@ export default function App() {
     setAgent2Status('pending');
     setAgent3Status('pending');
     setAgentErrors({});
+    setAgentNotes({});
     setReusedFlags({});
+    setSearchRetryFeedback('');
+    setSearchCooldownSec(0);
     setBannerError('');
   };
 
@@ -251,27 +295,66 @@ export default function App() {
   const runAgent2Task = async (analysisId: string, forceRefresh = false) => {
     setAgent2Status('running');
     setAgentErrors((prev) => ({ ...prev, agent2: undefined }));
-    try {
-      const step2 = await api.runRoadmap(analysisId, forceRefresh);
-      setActiveAnalysis((prev) =>
-        prev && prev.id === analysisId
-          ? {
-              ...prev,
-              roadmapReport: step2.roadmapReport,
-              updatedAt: step2.analysis.updatedAt,
-            }
-          : step2.analysis,
-      );
-      setReusedFlags((prev) => ({ ...prev, agent2: Boolean(step2.reusedFromCache) }));
-      setAgent2Status('completed');
-      return { ok: true as const };
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Verified roadmap generation failed. Please retry.';
-      setAgent2Status('error');
-      setAgentErrors((prev) => ({ ...prev, agent2: message }));
-      return { ok: false as const, message, error: err };
+    setAgentNotes((prev) => ({ ...prev, agent2: 'Building your personalized 8-week roadmap...' }));
+
+    const maxAutoRetries = AGENT2_RETRY_DELAYS_MS.length;
+    let lastErr: unknown = null;
+
+    for (let attempt = 0; attempt <= maxAutoRetries; attempt++) {
+      try {
+        if (attempt > 0) {
+          setAgentNotes((prev) => ({
+            ...prev,
+            agent2: `Retrying roadmap automatically (${attempt}/${maxAutoRetries})...`,
+          }));
+        }
+        const step2 = await api.runRoadmap(analysisId, forceRefresh);
+        setActiveAnalysis((prev) =>
+          prev && prev.id === analysisId
+            ? {
+                ...prev,
+                roadmapReport: step2.roadmapReport,
+                updatedAt: step2.analysis.updatedAt,
+              }
+            : step2.analysis,
+        );
+        setReusedFlags((prev) => ({ ...prev, agent2: Boolean(step2.reusedFromCache) }));
+        setAgentNotes((prev) => ({ ...prev, agent2: undefined }));
+        setAgent2Status('completed');
+        if (step2.roadmapReport.groundingStatus === 'fallback_no_search' && step2.roadmapReport.retryAfterSeconds) {
+          setSearchCooldownSec((prev) => Math.max(prev, Math.min(120, Math.ceil(step2.roadmapReport.retryAfterSeconds || 0))));
+        }
+        return { ok: true as const };
+      } catch (err) {
+        lastErr = err;
+        const canRetry = attempt < maxAutoRetries && isRetryableAgent2Error(err);
+        if (!canRetry) break;
+
+        const baseDelay = AGENT2_RETRY_DELAYS_MS[attempt];
+        const serverRetryMs =
+          err instanceof ApiError && err.code === 'RATE_LIMITED' && err.retryAfterSeconds
+            ? Math.min(20_000, Math.max(baseDelay, err.retryAfterSeconds * 1000))
+            : baseDelay;
+        const jitterMs = Math.floor(Math.random() * 600);
+        const totalWaitMs = serverRetryMs + jitterMs;
+        const waitSec = Math.max(1, Math.ceil(totalWaitMs / 1000));
+
+        setAgentNotes((prev) => ({
+          ...prev,
+          agent2: `Gemini is busy — retrying automatically in ${waitSec}s (${attempt + 1}/${maxAutoRetries})...`,
+        }));
+        await sleepMs(totalWaitMs);
+      }
     }
+
+    const message =
+      lastErr instanceof ApiError
+        ? lastErr.message
+        : 'Roadmap generation hit a temporary issue. Please retry this step.';
+    setAgentNotes((prev) => ({ ...prev, agent2: undefined }));
+    setAgent2Status('error');
+    setAgentErrors((prev) => ({ ...prev, agent2: message }));
+    return { ok: false as const, message, error: lastErr };
   };
 
   const runAgent3Task = async (analysisId: string, forceRefresh = false) => {
@@ -315,7 +398,10 @@ export default function App() {
     setMobileMenuOpen(false);
     setBannerError('');
     setAgentErrors({});
+    setAgentNotes({});
     setReusedFlags({});
+    setSearchRetryFeedback('');
+    setGroundingDetailsOpen(false);
     setRunningPipeline(true);
     setAgent1Status('running');
     setAgent2Status('pending');
@@ -333,6 +419,9 @@ export default function App() {
       setReusedFlags({ agent1: Boolean(step1.reusedFromCache) });
       setAgent1Status('completed');
       setActiveTab('analysis');
+      if (step1.gapReport.groundingStatus === 'fallback_no_search' && step1.gapReport.retryAfterSeconds) {
+        setSearchCooldownSec(Math.min(120, Math.ceil(step1.gapReport.retryAfterSeconds)));
+      }
 
       // Run Agent 2 (Roadmap) & Agent 3 (Interview Questions) concurrently
       // and independently so one failure never discards the other's result.
@@ -376,6 +465,7 @@ export default function App() {
     }
   };
 
+  // Retries ONLY Agent 2 using the already-saved Agent 1 analysis (never re-calls Agent 1 or 3).
   const handleRetryRoadmap = async (forceRefresh = false) => {
     if (!activeAnalysis || regeneratingRoadmap || runningPipeline) return;
     setBannerError('');
@@ -389,6 +479,51 @@ export default function App() {
       }
     } finally {
       setRegeneratingRoadmap(false);
+    }
+  };
+
+  // Retries live Google Search grounding without wiping the existing Role Fit analysis.
+  const handleRetryLiveSearch = async () => {
+    if (!activeAnalysis || retryingLiveSearch || runningPipeline || searchCooldownSec > 0) return;
+    setSearchRetryFeedback('');
+    setRetryingLiveSearch(true);
+    try {
+      const res = await api.runSkillGap(
+        activeAnalysis.cvText,
+        activeAnalysis.cvFilename,
+        activeAnalysis.targetGoal,
+        true,
+        activeAnalysis.id,
+      );
+      if (res.upgraded && res.gapReport.groundingStatus === 'live_grounded') {
+        setActiveAnalysis((prev) =>
+          prev && prev.id === activeAnalysis.id
+            ? {
+                ...prev,
+                gapReport: res.gapReport,
+                groundingStatus: 'live_grounded',
+                updatedAt: res.analysis.updatedAt,
+              }
+            : res.analysis,
+        );
+        setReusedFlags((prev) => ({ ...prev, agent1: false }));
+        setGroundingDetailsOpen(false);
+        setSearchRetryFeedback('Live web sources verified and added to your analysis.');
+        await refreshHistory();
+      } else {
+        const waitSec = Math.max(15, Math.min(120, Math.ceil(res.retryAfterSeconds ?? 60)));
+        setSearchCooldownSec(waitSec);
+        setSearchRetryFeedback(
+          'Live web search is still temporarily limited. Your existing analysis was kept intact.',
+        );
+      }
+    } catch {
+      setSearchCooldownSec(30);
+      setSearchRetryFeedback(
+        'Could not reach live web search right now. Your existing analysis was kept intact.',
+      );
+    } finally {
+      setRetryingLiveSearch(false);
     }
   };
 
@@ -649,6 +784,7 @@ export default function App() {
             matchScore={activeAnalysis?.gapReport.matchScore ?? null}
             verifiedSourceCount={allSources.length}
             errors={agentErrors}
+            stageNotes={agentNotes}
             reusedCache={reusedFlags}
             disabled={runningPipeline || regeneratingRoadmap || regeneratingQs}
             onRetry={{
@@ -811,13 +947,54 @@ export default function App() {
                         {activeAnalysis.gapReport.marketContext}
                       </p>
                       {isFallbackNoSearch && (activeFallbackNote || activeAnalysis.gapReport.groundingNote) && (
-                        <div className="rounded-xl bg-amber-50/90 border border-amber-200/80 px-3.5 py-2.5 text-xs text-amber-900 space-y-0.5 max-w-3xl">
-                          <div className="font-semibold">
-                            {getFallbackReasonHeading(activeAnalysis.gapReport.groundingFallbackReason)}
+                        <div className="rounded-xl bg-amber-50/75 border border-amber-200/70 px-3 py-2 text-xs text-amber-900 max-w-3xl">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium">
+                              Standard AI Mode · Live web search temporarily limited
+                            </span>
+                            <div className="flex items-center gap-3 shrink-0">
+                              <button
+                                type="button"
+                                onClick={handleRetryLiveSearch}
+                                disabled={retryingLiveSearch || runningPipeline || searchCooldownSec > 0}
+                                className="inline-flex items-center gap-1 font-semibold text-amber-900 hover:text-amber-950 disabled:opacity-55 cursor-pointer disabled:cursor-not-allowed"
+                              >
+                                {retryingLiveSearch ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="w-3 h-3" />
+                                )}
+                                <span>
+                                  {retryingLiveSearch
+                                    ? 'Checking search...'
+                                    : searchCooldownSec > 0
+                                      ? `Retry in ${searchCooldownSec}s`
+                                      : 'Retry with live search'}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setGroundingDetailsOpen((prev) => !prev)}
+                                className="inline-flex items-center gap-0.5 text-amber-800/85 hover:text-amber-950 font-medium cursor-pointer"
+                              >
+                                <span>{groundingDetailsOpen ? 'Hide' : 'Details'}</span>
+                                {groundingDetailsOpen ? (
+                                  <ChevronUp className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
                           </div>
-                          <p className="leading-relaxed">
-                            {activeAnalysis.gapReport.groundingNote || activeFallbackNote}
-                          </p>
+                          {groundingDetailsOpen && (
+                            <p className="mt-2 pt-2 border-t border-amber-200/60 text-[11px] leading-relaxed text-amber-900/90">
+                              {activeAnalysis.gapReport.groundingNote || activeFallbackNote}{' '}
+                              Your {activeAnalysis.gapReport.matchScore}% Role Fit analysis stays saved if live search is still unavailable.
+                            </p>
+                          )}
+                          {searchRetryFeedback && (
+                            <p className="mt-1.5 text-[11px] text-amber-800/90">{searchRetryFeedback}</p>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1036,11 +1213,50 @@ export default function App() {
 
                   {activeAnalysis.roadmapReport.groundingStatus !== 'live_grounded' &&
                     activeAnalysis.roadmapReport.groundingNote && (
-                      <div className="rounded-2xl bg-amber-50/90 border border-amber-200/80 px-4 py-3 text-xs text-amber-900 space-y-0.5">
-                        <div className="font-semibold">
-                          {getFallbackReasonHeading(activeAnalysis.roadmapReport.groundingFallbackReason)}
+                      <div className="rounded-xl bg-amber-50/75 border border-amber-200/70 px-3.5 py-2 text-xs text-amber-900">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium">
+                            Standard AI Mode · Live web search temporarily limited
+                          </span>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleRetryLiveSearch}
+                              disabled={retryingLiveSearch || runningPipeline || searchCooldownSec > 0}
+                              className="inline-flex items-center gap-1 font-semibold text-amber-900 hover:text-amber-950 disabled:opacity-55 cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              {retryingLiveSearch ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RotateCcw className="w-3 h-3" />
+                              )}
+                              <span>
+                                {retryingLiveSearch
+                                  ? 'Checking search...'
+                                  : searchCooldownSec > 0
+                                    ? `Retry in ${searchCooldownSec}s`
+                                    : 'Retry with live search'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setGroundingDetailsOpen((prev) => !prev)}
+                              className="inline-flex items-center gap-0.5 text-amber-800/85 hover:text-amber-950 font-medium cursor-pointer"
+                            >
+                              <span>{groundingDetailsOpen ? 'Hide' : 'Details'}</span>
+                              {groundingDetailsOpen ? (
+                                <ChevronUp className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
                         </div>
-                        <p className="leading-relaxed">{activeAnalysis.roadmapReport.groundingNote}</p>
+                        {groundingDetailsOpen && (
+                          <p className="mt-2 pt-2 border-t border-amber-200/60 text-[11px] leading-relaxed text-amber-900/90">
+                            {activeAnalysis.roadmapReport.groundingNote} Your existing analysis and roadmap remain saved.
+                          </p>
+                        )}
                       </div>
                     )}
 

@@ -19,6 +19,12 @@ export interface AgentStageCacheFlags {
   agent3?: boolean;
 }
 
+export interface AgentStageNotes {
+  agent1?: string;
+  agent2?: string;
+  agent3?: string;
+}
+
 interface PipelineTrackerProps {
   agent1: AgentStageStatus;
   agent2: AgentStageStatus;
@@ -28,6 +34,7 @@ interface PipelineTrackerProps {
   errors?: AgentStageErrors;
   onRetry?: AgentStageRetryHandlers;
   reusedCache?: AgentStageCacheFlags;
+  stageNotes?: AgentStageNotes;
   disabled?: boolean;
 }
 
@@ -40,6 +47,7 @@ export function PipelineTracker({
   errors,
   onRetry,
   reusedCache,
+  stageNotes,
   disabled,
 }: PipelineTrackerProps) {
   const stages = [
@@ -50,6 +58,7 @@ export function PipelineTracker({
       detail: 'Checks live web requirements against your CV',
       status: agent1,
       error: errors?.agent1,
+      note: stageNotes?.agent1,
       retry: onRetry?.agent1,
       cached: Boolean(reusedCache?.agent1),
       meta: typeof matchScore === 'number' && agent1 === 'completed' ? `${matchScore}% fit` : null,
@@ -61,13 +70,14 @@ export function PipelineTracker({
       detail: 'Curates real courses, portals, and milestones',
       status: agent2,
       error: errors?.agent2,
+      note: stageNotes?.agent2,
       retry: onRetry?.agent2,
       cached: Boolean(reusedCache?.agent2),
       meta:
         agent2 === 'completed'
           ? (verifiedSourceCount ?? 0) > 0
             ? `${verifiedSourceCount} sources cited`
-            : 'Fallback (no web links)'
+            : 'Standard AI mode'
           : null,
     },
     {
@@ -77,6 +87,7 @@ export function PipelineTracker({
       detail: 'Tailored Q&A with live mic transcription',
       status: agent3,
       error: errors?.agent3,
+      note: stageNotes?.agent3,
       retry: onRetry?.agent3,
       cached: Boolean(reusedCache?.agent3),
       meta: agent3 === 'completed' ? '5 questions ready' : null,
@@ -145,7 +156,11 @@ export function PipelineTracker({
               )}
             </div>
             <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-              {stage.status === 'error' && stage.error ? stage.error : stage.detail}
+              {stage.status === 'error' && stage.error
+                ? stage.error
+                : stage.status === 'running' && stage.note
+                  ? stage.note
+                  : stage.detail}
             </p>
             {stage.status === 'completed' && stage.cached && (
               <p className="text-[11px] font-medium text-blue-700/85 mt-1.5">

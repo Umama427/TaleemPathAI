@@ -172,7 +172,7 @@ function sendAiError(res: Response, err: unknown, fallback: string): void {
   }
 
   res.status(502).json({
-    error: msg && msg.length < 240 ? msg : fallback,
+    error: fallback,
     code: 'UPSTREAM_ERROR',
     retryable: true,
   });
@@ -632,12 +632,55 @@ app.post('/api/pipeline/analyze', requireAuth, async (req: AuthenticatedRequest,
       }
     }
 
+    const upgradeAnalysisId = String(req.body?.upgradeAnalysisId || '').trim();
     const gapReport = await runAgent1SkillGap({ cvText, targetGoal, forceRefresh });
     const groundingStatus: GroundingStatus =
       gapReport.groundingStatus ||
       (gapReport.groundingMode === 'google_search' && gapReport.verifiedSources.length > 0
         ? 'live_grounded'
         : 'fallback_no_search');
+
+    // When retrying live search for an existing saved analysis, never overwrite or wipe
+    // the user's current Role Fit report unless live Google Search actually succeeded.
+    if (upgradeAnalysisId) {
+      const existingRecord = findAnalysisForUser(upgradeAnalysisId, req.authUser!.id);
+      if (existingRecord) {
+        if (groundingStatus !== 'live_grounded') {
+          res.json({
+            analysisId: existingRecord.id,
+            gapReport: existingRecord.gapReport,
+            analysis: existingRecord,
+            reusedFromCache: false,
+            upgraded: false,
+            retryAfterSeconds: gapReport.retryAfterSeconds ?? 60,
+            groundingFallbackReason: gapReport.groundingFallbackReason,
+            groundingNote: gapReport.groundingNote,
+          });
+          return;
+        }
+        const upgradedRecord = patchAnalysisForUser(
+          upgradeAnalysisId,
+          req.authUser!.id,
+          (curr) => ({
+            ...curr,
+            gapReport: { ...gapReport, groundingStatus: 'live_grounded' },
+            groundingStatus: 'live_grounded',
+          }),
+        );
+        res.json({
+          analysisId: existingRecord.id,
+          gapReport: { ...gapReport, groundingStatus: 'live_grounded' },
+          analysis: upgradedRecord || {
+            ...existingRecord,
+            gapReport: { ...gapReport, groundingStatus: 'live_grounded' },
+            groundingStatus: 'live_grounded',
+          },
+          reusedFromCache: false,
+          upgraded: true,
+        });
+        return;
+      }
+    }
 
     const now = new Date().toISOString();
     const analysisId = crypto.randomUUID();
@@ -658,7 +701,13 @@ app.post('/api/pipeline/analyze', requireAuth, async (req: AuthenticatedRequest,
     };
     upsertAnalysis(record);
 
-    res.json({ analysisId, gapReport: record.gapReport, analysis: record, reusedFromCache: false });
+    res.json({
+      analysisId,
+      gapReport: record.gapReport,
+      analysis: record,
+      reusedFromCache: false,
+      upgraded: true,
+    });
   } catch (err) {
     safeLogError('Agent 1 error', err);
     sendAiError(res, err, 'Skill-gap research failed. Please try again.');
