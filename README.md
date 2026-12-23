@@ -10,14 +10,14 @@ A full-stack SaaS web application built with **React 19, Vite 8, Tailwind CSS v4
 
 ```mermaid
 flowchart LR
-  Client["Client (React 19 + Vite + Tailwind v4)"] --> ExpressAPI["Express API (server.ts)"]
-  ExpressAPI --> AuthCache["Auth / 6-Digit Email OTP + Cache & Rate Queue"]
-  AuthCache --> Agent1["Agent 1: Skill-Gap Research (Live Grounded / Fallback)"]
-  Agent1 --> Parallel["Promise.allSettled (Atomic Persistence)"]
-  Parallel --> Agent2["Agent 2: 8-Week Roadmap"]
-  Parallel --> Agent3["Agent 3: Voice Mock Interview"]
-  Agent2 --> Output["PDF Export & History Store (.data/taleempath-store.json)"]
-  Agent3 --> Output
+    Client["Client - React 19, Vite, Tailwind v4"] --> ExpressAPI["Express API - server.ts"]
+    ExpressAPI --> AuthCache["Auth, 6-Digit Email OTP, Cache and Queue"]
+    AuthCache --> Agent1["Agent 1: Skill-Gap Research"]
+    Agent1 --> Parallel["Promise.allSettled - Atomic Persistence"]
+    Parallel --> Agent2["Agent 2: 8-Week Roadmap"]
+    Parallel --> Agent3["Agent 3: Voice Mock Interview"]
+    Agent2 --> Output["PDF Export and History Store"]
+    Agent3 --> Output
 ```
 
 ---
