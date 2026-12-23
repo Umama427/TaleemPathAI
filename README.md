@@ -1,7 +1,5 @@
 # TaleemPath AI — Career & Scholarship Intelligence Platform
 
-> **Demo Preview:** _Insert a redacted screenshot or short GIF here (ensure personal email addresses, API keys, and OTP codes are hidden or blurred before committing)._
-
 A full-stack SaaS web application built with **React 19, Vite 8, Tailwind CSS v4, Express, TypeScript, and `@google/genai`**.
 
 ---
