@@ -2,9 +2,10 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express from 'express';
+import express, { type Response } from 'express';
 import multer from 'multer';
 import {
+  AiServiceError,
   runAgent1SkillGap,
   runAgent2Roadmap,
   runAgent3EvaluateAnswer,
@@ -32,9 +33,11 @@ import {
   deleteSessionByTokenHash,
   deleteSessionsForUser,
   findAnalysisForUser,
+  findRecentMatchingAnalysis,
   findUserByEmail,
   listAnalysesForUser,
   normalizeEmail,
+  patchAnalysisForUser,
   upsertAnalysis,
   upsertUser,
 } from './server/store.ts';
@@ -56,10 +59,15 @@ app.use((_req, res, next) => {
   next();
 });
 
-// Simple in-memory rate limiter for auth endpoints
+// Bounded in-memory rate limiter for auth endpoints (auto-prunes expired buckets)
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
   const now = Date.now();
+  if (rateBuckets.size > 500) {
+    for (const [k, v] of rateBuckets.entries()) {
+      if (now > v.resetAt) rateBuckets.delete(k);
+    }
+  }
   const bucket = rateBuckets.get(key);
   if (!bucket || now > bucket.resetAt) {
     rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
@@ -89,18 +97,53 @@ const uploadAudio = multer({
   limits: { fileSize: 12 * 1024 * 1024 },
 });
 
-function formatErrorMessage(err: unknown, fallback: string): string {
+function sendAiError(res: Response, err: unknown, fallback: string): void {
+  if (err instanceof AiServiceError) {
+    if (err.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(err.retryAfterSeconds));
+    }
+    res.status(err.status).json({
+      error: err.message,
+      code: err.code,
+      retryAfterSeconds: err.retryAfterSeconds,
+      retryable: err.retryable,
+    });
+    return;
+  }
+
   const msg = err instanceof Error ? err.message : String(err || '');
   if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
-    return 'Gemini API key issue detected. Please verify GEMINI_API_KEY in Settings > Secrets.';
+    res.status(403).json({
+      error: 'Gemini API key issue detected. Please verify GEMINI_API_KEY in .env or Settings > Secrets.',
+      code: 'INVALID_API_KEY',
+      retryable: false,
+    });
+    return;
   }
   if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
-    return 'AI service rate limit reached. Please wait a moment and try again.';
+    res.setHeader('Retry-After', '15');
+    res.status(429).json({
+      error: 'Gemini rate limit reached temporarily. Please wait a few seconds and retry.',
+      code: 'RATE_LIMITED',
+      retryAfterSeconds: 15,
+      retryable: true,
+    });
+    return;
   }
   if (msg.includes('GEMINI_API_KEY is not configured')) {
-    return 'GEMINI_API_KEY is not configured on the server yet.';
+    res.status(500).json({
+      error: 'GEMINI_API_KEY is not configured on the server yet.',
+      code: 'MISSING_API_KEY',
+      retryable: false,
+    });
+    return;
   }
-  return msg && msg.length < 240 ? msg : fallback;
+
+  res.status(502).json({
+    error: msg && msg.length < 240 ? msg : fallback,
+    code: 'UPSTREAM_ERROR',
+    retryable: true,
+  });
 }
 
 // -----------------------------------------------------------------------------
@@ -109,6 +152,7 @@ function formatErrorMessage(err: unknown, fallback: string): string {
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     emailDeliveryConfigured: isLiveEmailConfigured(),
   });
 });
@@ -513,10 +557,11 @@ app.post('/api/cv/extract', requireAuth, (req, res) => {
       return;
     }
     try {
-      const text = await extractTextFromUpload(req.file);
+      const text = (await extractTextFromUpload(req.file)).replace(/\0/g, '').trim();
       if (!text || text.length < 30) {
         res.status(400).json({
-          error: 'Could not extract enough readable text from this file. Please try another PDF/DOCX or paste your CV text.',
+          error:
+            'Could not extract enough readable text from this file. Please try another PDF/DOCX or paste your CV text.',
         });
         return;
       }
@@ -527,7 +572,9 @@ app.post('/api/cv/extract', requireAuth, (req, res) => {
       });
     } catch (err) {
       console.error('CV extract error:', err);
-      res.status(400).json({ error: formatErrorMessage(err, 'Unable to parse this CV file.') });
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to parse this CV file.',
+      });
     }
   });
 });
@@ -537,6 +584,7 @@ app.post('/api/pipeline/analyze', requireAuth, async (req: AuthenticatedRequest,
     const cvText = String(req.body?.cvText || '').trim();
     const cvFilename = String(req.body?.cvFilename || 'Uploaded_CV.txt').trim().slice(0, 120);
     const targetGoal = String(req.body?.targetGoal || '').trim().slice(0, 200);
+    const forceRefresh = Boolean(req.body?.forceRefresh);
 
     if (cvText.length < 40) {
       res.status(400).json({ error: 'Please upload or load a CV before running the analysis.' });
@@ -547,7 +595,25 @@ app.post('/api/pipeline/analyze', requireAuth, async (req: AuthenticatedRequest,
       return;
     }
 
-    const gapReport = await runAgent1SkillGap({ cvText, targetGoal });
+    // Reuse an identical recent analysis for this user to avoid duplicate Gemini calls
+    if (!forceRefresh) {
+      const cached = findRecentMatchingAnalysis({
+        userId: req.authUser!.id,
+        cvText,
+        targetGoal,
+      });
+      if (cached) {
+        res.json({
+          analysisId: cached.id,
+          gapReport: cached.gapReport,
+          analysis: cached,
+          reusedFromCache: true,
+        });
+        return;
+      }
+    }
+
+    const gapReport = await runAgent1SkillGap({ cvText, targetGoal, forceRefresh });
 
     const now = new Date().toISOString();
     const analysisId = crypto.randomUUID();
@@ -567,19 +633,29 @@ app.post('/api/pipeline/analyze', requireAuth, async (req: AuthenticatedRequest,
     };
     upsertAnalysis(record);
 
-    res.json({ analysisId, gapReport, analysis: record });
+    res.json({ analysisId, gapReport, analysis: record, reusedFromCache: false });
   } catch (err) {
     console.error('Agent 1 error:', err);
-    res.status(502).json({ error: formatErrorMessage(err, 'Skill-gap research failed. Please try again.') });
+    sendAiError(res, err, 'Skill-gap research failed. Please try again.');
   }
 });
 
 app.post('/api/pipeline/roadmap', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const analysisId = String(req.body?.analysisId || '').trim();
+    const forceRefresh = Boolean(req.body?.forceRefresh);
     const record = findAnalysisForUser(analysisId, req.authUser!.id);
     if (!record) {
       res.status(404).json({ error: 'Analysis session not found. Please run Agent 1 first.' });
+      return;
+    }
+
+    if (!forceRefresh && record.roadmapReport && record.roadmapReport.weeks.length > 0) {
+      res.json({
+        roadmapReport: record.roadmapReport,
+        analysis: record,
+        reusedFromCache: true,
+      });
       return;
     }
 
@@ -587,25 +663,41 @@ app.post('/api/pipeline/roadmap', requireAuth, async (req: AuthenticatedRequest,
       cvText: record.cvText,
       targetGoal: record.targetGoal,
       gapReport: record.gapReport,
+      forceRefresh,
     });
 
-    record.roadmapReport = roadmapReport;
-    record.updatedAt = new Date().toISOString();
-    upsertAnalysis(record);
+    const updated = patchAnalysisForUser(analysisId, req.authUser!.id, (curr) => ({
+      ...curr,
+      roadmapReport,
+    }));
 
-    res.json({ roadmapReport, analysis: record });
+    res.json({
+      roadmapReport,
+      analysis: updated || { ...record, roadmapReport },
+      reusedFromCache: false,
+    });
   } catch (err) {
     console.error('Agent 2 error:', err);
-    res.status(502).json({ error: formatErrorMessage(err, 'Verified roadmap generation failed. Please try again.') });
+    sendAiError(res, err, 'Verified roadmap generation failed. Please retry.');
   }
 });
 
 app.post('/api/interview/questions', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const analysisId = String(req.body?.analysisId || '').trim();
+    const forceRefresh = Boolean(req.body?.forceRefresh);
     const record = findAnalysisForUser(analysisId, req.authUser!.id);
     if (!record) {
       res.status(404).json({ error: 'Analysis session not found. Please run Agent 1 first.' });
+      return;
+    }
+
+    if (!forceRefresh && record.interviewQuestions.length > 0) {
+      res.json({
+        questions: record.interviewQuestions,
+        analysis: record,
+        reusedFromCache: true,
+      });
       return;
     }
 
@@ -613,17 +705,23 @@ app.post('/api/interview/questions', requireAuth, async (req: AuthenticatedReque
       cvText: record.cvText,
       targetGoal: record.targetGoal,
       gapReport: record.gapReport,
+      forceRefresh,
     });
 
-    record.interviewQuestions = questions;
-    record.interviewHistory = [];
-    record.updatedAt = new Date().toISOString();
-    upsertAnalysis(record);
+    const updated = patchAnalysisForUser(analysisId, req.authUser!.id, (curr) => ({
+      ...curr,
+      interviewQuestions: questions,
+      interviewHistory: forceRefresh ? [] : curr.interviewHistory,
+    }));
 
-    res.json({ questions, analysis: record });
+    res.json({
+      questions,
+      analysis: updated || { ...record, interviewQuestions: questions },
+      reusedFromCache: false,
+    });
   } catch (err) {
     console.error('Agent 3 questions error:', err);
-    res.status(502).json({ error: formatErrorMessage(err, 'Could not generate interview questions.') });
+    sendAiError(res, err, 'Could not generate interview questions.');
   }
 });
 
@@ -662,28 +760,29 @@ app.post('/api/interview/evaluate', requireAuth, async (req: AuthenticatedReques
       createdAt: new Date().toISOString(),
     };
 
-    record.interviewHistory = [...record.interviewHistory, entry];
-    record.updatedAt = new Date().toISOString();
-    upsertAnalysis(record);
+    const updated = patchAnalysisForUser(analysisId, req.authUser!.id, (curr) => ({
+      ...curr,
+      interviewHistory: [...curr.interviewHistory, entry],
+    }));
 
-    res.json({ entry, analysis: record });
+    res.json({ entry, analysis: updated || { ...record, interviewHistory: [...record.interviewHistory, entry] } });
   } catch (err) {
     console.error('Agent 3 evaluate error:', err);
-    res.status(502).json({ error: formatErrorMessage(err, 'Could not evaluate your answer.') });
+    sendAiError(res, err, 'Could not evaluate your answer.');
   }
 });
 
 app.post('/api/interview/reset', requireAuth, (req: AuthenticatedRequest, res) => {
   const analysisId = String(req.body?.analysisId || '').trim();
-  const record = findAnalysisForUser(analysisId, req.authUser!.id);
-  if (!record) {
+  const updated = patchAnalysisForUser(analysisId, req.authUser!.id, (curr) => ({
+    ...curr,
+    interviewHistory: [],
+  }));
+  if (!updated) {
     res.status(404).json({ error: 'Analysis session not found.' });
     return;
   }
-  record.interviewHistory = [];
-  record.updatedAt = new Date().toISOString();
-  upsertAnalysis(record);
-  res.json({ ok: true, analysis: record });
+  res.json({ ok: true, analysis: updated });
 });
 
 app.post('/api/interview/transcribe', requireAuth, (req, res) => {
@@ -702,7 +801,7 @@ app.post('/api/interview/transcribe', requireAuth, (req, res) => {
       res.json({ transcript });
     } catch (err) {
       console.error('Audio transcription error:', err);
-      res.status(502).json({ error: formatErrorMessage(err, 'Could not transcribe audio clip.') });
+      sendAiError(res, err, 'Could not transcribe audio clip.');
     }
   });
 });

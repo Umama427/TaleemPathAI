@@ -21,31 +21,78 @@ export function getAuthToken(): string | null {
 
 export class ApiError extends Error {
   status: number;
+  code?: string;
+  retryAfterSeconds?: number;
+  retryable?: boolean;
   data: Record<string, unknown>;
 
   constructor(message: string, status: number, data: Record<string, unknown> = {}) {
     super(message);
+    this.name = 'ApiError';
     this.status = status;
     this.data = data;
+    this.code = typeof data.code === 'string' ? data.code : undefined;
+    this.retryAfterSeconds =
+      typeof data.retryAfterSeconds === 'number' && Number.isFinite(data.retryAfterSeconds)
+        ? data.retryAfterSeconds
+        : undefined;
+    this.retryable = typeof data.retryable === 'boolean' ? data.retryable : undefined;
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers || {});
+interface RequestOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { timeoutMs = 20_000, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
-  if (!(options.body instanceof FormData) && options.body && !headers.has('Content-Type')) {
+  if (!(fetchOptions.body instanceof FormData) && fetchOptions.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(path, { ...options, headers });
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...fetchOptions,
+      headers,
+      signal: fetchOptions.signal || controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('The request timed out. Please retry this step.', 504, {
+        code: 'TIMEOUT',
+        retryable: true,
+      });
+    }
+    throw new ApiError(
+      err instanceof Error ? err.message : 'Network error. Please check your connection and retry.',
+      0,
+      { code: 'NETWORK_ERROR', retryable: true },
+    );
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+
   const contentType = response.headers.get('content-type') || '';
   const data = contentType.includes('application/json')
     ? ((await response.json()) as Record<string, unknown>)
     : {};
 
   if (!response.ok) {
+    const headerRetryAfter = response.headers.get('retry-after');
+    if (headerRetryAfter && typeof data.retryAfterSeconds !== 'number') {
+      const parsed = Number(headerRetryAfter);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        data.retryAfterSeconds = Math.ceil(parsed);
+      }
+    }
     throw new ApiError(
       typeof data.error === 'string' ? data.error : `Request failed (${response.status}).`,
       response.status,
@@ -58,14 +105,17 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 export interface VerificationDispatchResponse {
   message: string;
   email?: string;
-  deliveryMode: 'email' | 'preview';
+  deliveryMode: 'email' | 'preview' | 'error';
   previewCode?: string;
   notice?: string;
   expiresInSeconds?: number;
 }
 
 export const api = {
-  health: () => request<{ ok: boolean; emailDeliveryConfigured: boolean }>('/api/health'),
+  health: () =>
+    request<{ ok: boolean; geminiConfigured?: boolean; emailDeliveryConfigured: boolean }>(
+      '/api/health',
+    ),
 
   signup: (fullName: string, email: string, password: string) =>
     request<VerificationDispatchResponse>('/api/auth/signup', {
@@ -113,32 +163,43 @@ export const api = {
     return request<{ filename: string; text: string; charCount: number }>('/api/cv/extract', {
       method: 'POST',
       body: form,
+      timeoutMs: 30_000,
     });
   },
 
-  runSkillGap: (cvText: string, cvFilename: string, targetGoal: string) =>
-    request<{ analysisId: string; gapReport: GapReport; analysis: SavedAnalysis }>(
-      '/api/pipeline/analyze',
-      {
-        method: 'POST',
-        body: JSON.stringify({ cvText, cvFilename, targetGoal }),
-      },
-    ),
-
-  runRoadmap: (analysisId: string) =>
-    request<{ roadmapReport: RoadmapReport; analysis: SavedAnalysis }>('/api/pipeline/roadmap', {
+  runSkillGap: (cvText: string, cvFilename: string, targetGoal: string, forceRefresh = false) =>
+    request<{
+      analysisId: string;
+      gapReport: GapReport;
+      analysis: SavedAnalysis;
+      reusedFromCache?: boolean;
+    }>('/api/pipeline/analyze', {
       method: 'POST',
-      body: JSON.stringify({ analysisId }),
+      body: JSON.stringify({ cvText, cvFilename, targetGoal, forceRefresh }),
+      timeoutMs: 65_000,
     }),
 
-  generateInterviewQuestions: (analysisId: string) =>
-    request<{ questions: InterviewQuestion[]; analysis: SavedAnalysis }>(
-      '/api/interview/questions',
-      {
-        method: 'POST',
-        body: JSON.stringify({ analysisId }),
-      },
-    ),
+  runRoadmap: (analysisId: string, forceRefresh = false) =>
+    request<{
+      roadmapReport: RoadmapReport;
+      analysis: SavedAnalysis;
+      reusedFromCache?: boolean;
+    }>('/api/pipeline/roadmap', {
+      method: 'POST',
+      body: JSON.stringify({ analysisId, forceRefresh }),
+      timeoutMs: 65_000,
+    }),
+
+  generateInterviewQuestions: (analysisId: string, forceRefresh = false) =>
+    request<{
+      questions: InterviewQuestion[];
+      analysis: SavedAnalysis;
+      reusedFromCache?: boolean;
+    }>('/api/interview/questions', {
+      method: 'POST',
+      body: JSON.stringify({ analysisId, forceRefresh }),
+      timeoutMs: 60_000,
+    }),
 
   evaluateAnswer: (payload: {
     analysisId: string;
@@ -150,6 +211,7 @@ export const api = {
     request<{ entry: InterviewRecord; analysis: SavedAnalysis }>('/api/interview/evaluate', {
       method: 'POST',
       body: JSON.stringify(payload),
+      timeoutMs: 60_000,
     }),
 
   resetInterview: (analysisId: string) =>
@@ -164,6 +226,7 @@ export const api = {
     return request<{ transcript: string }>('/api/interview/transcribe', {
       method: 'POST',
       body: form,
+      timeoutMs: 45_000,
     });
   },
 

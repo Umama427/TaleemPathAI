@@ -14,6 +14,7 @@ import {
   LogOut,
   Menu,
   Mic,
+  RotateCcw,
   SlidersHorizontal,
   Trash2,
   XCircle,
@@ -21,7 +22,11 @@ import {
 import { AuthScreen } from './components/AuthScreen';
 import { BrandMark } from './components/BrandMark';
 import { MockInterviewStudio } from './components/MockInterviewStudio';
-import { PipelineTracker } from './components/PipelineTracker';
+import {
+  PipelineTracker,
+  type AgentStageCacheFlags,
+  type AgentStageErrors,
+} from './components/PipelineTracker';
 import { SidebarControls } from './components/SidebarControls';
 import { api, setAuthToken } from './lib/api';
 import { downloadRoadmapPdf } from './lib/exportPdf';
@@ -62,7 +67,10 @@ export default function App() {
   const [agent1Status, setAgent1Status] = useState<AgentStageStatus>('pending');
   const [agent2Status, setAgent2Status] = useState<AgentStageStatus>('pending');
   const [agent3Status, setAgent3Status] = useState<AgentStageStatus>('pending');
+  const [agentErrors, setAgentErrors] = useState<AgentStageErrors>({});
+  const [reusedFlags, setReusedFlags] = useState<AgentStageCacheFlags>({});
   const [activeAnalysis, setActiveAnalysis] = useState<SavedAnalysis | null>(null);
+  const [regeneratingRoadmap, setRegeneratingRoadmap] = useState(false);
   const [regeneratingQs, setRegeneratingQs] = useState(false);
 
   // Saved history & feedback
@@ -108,6 +116,8 @@ export default function App() {
     setAgent1Status('pending');
     setAgent2Status('pending');
     setAgent3Status('pending');
+    setAgentErrors({});
+    setReusedFlags({});
     setBannerError('');
   };
 
@@ -131,7 +141,61 @@ export default function App() {
     setCvFilename(SAMPLE_CV_FILENAME);
   };
 
-  const handleRunPipeline = async () => {
+  const runAgent2Task = async (analysisId: string, forceRefresh = false) => {
+    setAgent2Status('running');
+    setAgentErrors((prev) => ({ ...prev, agent2: undefined }));
+    try {
+      const step2 = await api.runRoadmap(analysisId, forceRefresh);
+      setActiveAnalysis((prev) =>
+        prev && prev.id === analysisId
+          ? {
+              ...prev,
+              roadmapReport: step2.roadmapReport,
+              updatedAt: step2.analysis.updatedAt,
+            }
+          : step2.analysis,
+      );
+      setReusedFlags((prev) => ({ ...prev, agent2: Boolean(step2.reusedFromCache) }));
+      setAgent2Status('completed');
+      return { ok: true as const };
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Verified roadmap generation failed. Please retry.';
+      setAgent2Status('error');
+      setAgentErrors((prev) => ({ ...prev, agent2: message }));
+      return { ok: false as const, message };
+    }
+  };
+
+  const runAgent3Task = async (analysisId: string, forceRefresh = false) => {
+    setAgent3Status('running');
+    setAgentErrors((prev) => ({ ...prev, agent3: undefined }));
+    try {
+      const step3 = await api.generateInterviewQuestions(analysisId, forceRefresh);
+      setActiveAnalysis((prev) =>
+        prev && prev.id === analysisId
+          ? {
+              ...prev,
+              interviewQuestions: step3.questions,
+              interviewHistory: forceRefresh ? [] : prev.interviewHistory,
+              updatedAt: step3.analysis.updatedAt,
+            }
+          : step3.analysis,
+      );
+      setReusedFlags((prev) => ({ ...prev, agent3: Boolean(step3.reusedFromCache) }));
+      setAgent3Status('completed');
+      return { ok: true as const };
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Could not generate interview questions. Please retry.';
+      setAgent3Status('error');
+      setAgentErrors((prev) => ({ ...prev, agent3: message }));
+      return { ok: false as const, message };
+    }
+  };
+
+  const handleRunPipeline = async (forceRefresh = false) => {
+    if (runningPipeline) return;
     if (!cvText.trim()) {
       setBannerError('Please upload a CV or load the sample CS student CV first.');
       return;
@@ -143,6 +207,8 @@ export default function App() {
 
     setMobileMenuOpen(false);
     setBannerError('');
+    setAgentErrors({});
+    setReusedFlags({});
     setRunningPipeline(true);
     setAgent1Status('running');
     setAgent2Status('pending');
@@ -150,65 +216,81 @@ export default function App() {
 
     try {
       // Agent 1: Google Search grounded CV skill-gap analysis
-      const step1 = await api.runSkillGap(cvText, cvFilename || 'Uploaded_CV.txt', finalTargetGoal);
+      const step1 = await api.runSkillGap(
+        cvText,
+        cvFilename || 'Uploaded_CV.txt',
+        finalTargetGoal,
+        forceRefresh,
+      );
       setActiveAnalysis(step1.analysis);
+      setReusedFlags({ agent1: Boolean(step1.reusedFromCache) });
       setAgent1Status('completed');
       setActiveTab('analysis');
 
-      // Agent 2: Google Search grounded 8-week roadmap
-      setAgent2Status('running');
-      try {
-        const step2 = await api.runRoadmap(step1.analysisId);
-        setActiveAnalysis(step2.analysis);
-        setAgent2Status('completed');
-      } catch (err) {
-        setAgent2Status('error');
-        setBannerError(
-          err instanceof Error
-            ? `Roadmap step encountered an issue: ${err.message}`
-            : 'Roadmap generation failed.',
-        );
+      // Run Agent 2 (Roadmap) & Agent 3 (Interview Questions) concurrently
+      // and independently so one failure never discards the other's result.
+      const [res2, res3] = await Promise.allSettled([
+        runAgent2Task(step1.analysisId, forceRefresh),
+        runAgent3Task(step1.analysisId, forceRefresh),
+      ]);
+
+      const failures: string[] = [];
+      if (res2.status === 'fulfilled' && !res2.value.ok) {
+        failures.push(`Roadmap: ${res2.value.message}`);
+      } else if (res2.status === 'rejected') {
+        failures.push('Roadmap generation failed.');
+      }
+      if (res3.status === 'fulfilled' && !res3.value.ok) {
+        failures.push(`Interview prep: ${res3.value.message}`);
+      } else if (res3.status === 'rejected') {
+        failures.push('Interview question generation failed.');
       }
 
-      // Agent 3: Personalized spoken interview questions
-      setAgent3Status('running');
-      try {
-        const step3 = await api.generateInterviewQuestions(step1.analysisId);
-        setActiveAnalysis(step3.analysis);
-        setAgent3Status('completed');
-      } catch (err) {
-        setAgent3Status('error');
-        setBannerError((prev) =>
-          prev
-            ? prev
-            : err instanceof Error
-              ? `Interview prep encountered an issue: ${err.message}`
-              : 'Could not generate interview questions.',
+      if (failures.length > 0) {
+        setBannerError(
+          `Skill-gap analysis saved. ${failures.join(' · ')} Use "Retry step" on any failed stage above.`,
         );
       }
 
       await refreshHistory();
     } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Analysis pipeline failed. Please try again.';
       setAgent1Status('error');
-      setBannerError(err instanceof Error ? err.message : 'Analysis pipeline failed. Please try again.');
+      setAgentErrors({ agent1: message });
+      setBannerError(message);
     } finally {
       setRunningPipeline(false);
     }
   };
 
-  const handleRegenerateQuestions = async () => {
-    if (!activeAnalysis) return;
+  const handleRetryRoadmap = async (forceRefresh = false) => {
+    if (!activeAnalysis || regeneratingRoadmap || runningPipeline) return;
+    setBannerError('');
+    setRegeneratingRoadmap(true);
+    try {
+      const result = await runAgent2Task(activeAnalysis.id, forceRefresh);
+      if (!result.ok) {
+        setBannerError(`Roadmap retry failed: ${result.message}`);
+      } else {
+        await refreshHistory();
+      }
+    } finally {
+      setRegeneratingRoadmap(false);
+    }
+  };
+
+  const handleRegenerateQuestions = async (forceRefresh = true) => {
+    if (!activeAnalysis || regeneratingQs || runningPipeline) return;
     setBannerError('');
     setRegeneratingQs(true);
-    setAgent3Status('running');
     try {
-      const res = await api.generateInterviewQuestions(activeAnalysis.id);
-      setActiveAnalysis(res.analysis);
-      setAgent3Status('completed');
-      await refreshHistory();
-    } catch (err) {
-      setAgent3Status('error');
-      setBannerError(err instanceof Error ? err.message : 'Could not generate interview questions.');
+      const result = await runAgent3Task(activeAnalysis.id, forceRefresh);
+      if (!result.ok) {
+        setBannerError(`Interview prep retry failed: ${result.message}`);
+      } else {
+        await refreshHistory();
+      }
     } finally {
       setRegeneratingQs(false);
     }
@@ -216,6 +298,8 @@ export default function App() {
 
   const handleLoadSavedAnalysis = async (id: string) => {
     setBannerError('');
+    setAgentErrors({});
+    setReusedFlags({});
     try {
       const res = await api.getAnalysis(id);
       const a = res.analysis;
@@ -240,6 +324,8 @@ export default function App() {
         setAgent1Status('pending');
         setAgent2Status('pending');
         setAgent3Status('pending');
+        setAgentErrors({});
+        setReusedFlags({});
       }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Could not delete analysis.');
@@ -358,7 +444,7 @@ export default function App() {
               onGoalPresetChange={setGoalPreset}
               customGoal={customGoal}
               onCustomGoalChange={setCustomGoal}
-              onRunAnalysis={handleRunPipeline}
+              onRunAnalysis={() => handleRunPipeline(false)}
               runningPipeline={runningPipeline}
               matchScore={activeAnalysis?.gapReport.matchScore ?? null}
               onCloseMobile={() => setMobileMenuOpen(false)}
@@ -385,7 +471,7 @@ export default function App() {
             onGoalPresetChange={setGoalPreset}
             customGoal={customGoal}
             onCustomGoalChange={setCustomGoal}
-            onRunAnalysis={handleRunPipeline}
+            onRunAnalysis={() => handleRunPipeline(false)}
             runningPipeline={runningPipeline}
             matchScore={activeAnalysis?.gapReport.matchScore ?? null}
           />
@@ -436,6 +522,14 @@ export default function App() {
             agent2={agent2Status}
             agent3={agent3Status}
             matchScore={activeAnalysis?.gapReport.matchScore ?? null}
+            errors={agentErrors}
+            reusedCache={reusedFlags}
+            disabled={runningPipeline || regeneratingRoadmap || regeneratingQs}
+            onRetry={{
+              agent1: () => handleRunPipeline(false),
+              agent2: activeAnalysis ? () => handleRetryRoadmap(false) : undefined,
+              agent3: activeAnalysis ? () => handleRegenerateQuestions(false) : undefined,
+            }}
           />
 
           {/* Error Notice */}
@@ -503,6 +597,20 @@ export default function App() {
                         <span className="font-mono tabular-nums">
                           {activeAnalysis.gapReport.verifiedSources.length} web sources cited
                         </span>
+                        {reusedFlags.agent1 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRunPipeline(true)}
+                              disabled={runningPipeline}
+                              className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-900 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Run fresh check</span>
+                            </button>
+                          </>
+                        )}
                       </div>
                       <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-900 leading-snug">
                         {activeAnalysis.targetGoal}
@@ -638,8 +746,8 @@ export default function App() {
           {activeTab === 'roadmap' && (
             <>
               {!activeAnalysis?.roadmapReport ? (
-                <div className="glass-panel rounded-3xl p-10 text-center space-y-3">
-                  {agent2Status === 'running' ? (
+                <div className="glass-panel rounded-3xl p-10 text-center space-y-4">
+                  {agent2Status === 'running' || regeneratingRoadmap ? (
                     <>
                       <Loader2 className="w-6 h-6 text-blue-700 animate-spin mx-auto" />
                       <h3 className="font-display text-lg font-bold text-slate-900">
@@ -648,6 +756,45 @@ export default function App() {
                       <p className="text-sm text-slate-600 max-w-md mx-auto">
                         We are confirming current, reputable resources via Google Search before building your 8-week schedule.
                       </p>
+                    </>
+                  ) : agent2Status === 'error' && activeAnalysis ? (
+                    <>
+                      <AlertCircle className="w-6 h-6 text-red-600 mx-auto" />
+                      <h3 className="font-display text-lg font-bold text-slate-900">
+                        Roadmap generation paused
+                      </h3>
+                      <p className="text-sm text-slate-600 max-w-md mx-auto">
+                        {agentErrors.agent2 ||
+                          'Your skill-gap analysis is saved. Retry this step to generate your verified 8-week roadmap.'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleRetryRoadmap(false)}
+                        disabled={regeneratingRoadmap || runningPipeline}
+                        className="btn-primary px-5 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                        <span>Retry Roadmap</span>
+                      </button>
+                    </>
+                  ) : activeAnalysis ? (
+                    <>
+                      <BookOpen className="w-6 h-6 text-blue-700 mx-auto" />
+                      <h3 className="font-display text-lg font-bold text-slate-900">
+                        Generate your 8-week roadmap
+                      </h3>
+                      <p className="text-sm text-slate-600 max-w-md mx-auto">
+                        Build a verified, source-cited 8-week schedule using your completed skill-gap report.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleRetryRoadmap(false)}
+                        disabled={regeneratingRoadmap || runningPipeline}
+                        className="btn-primary px-5 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+                      >
+                        <BookOpen className="w-4 h-4" />
+                        <span>Generate Roadmap</span>
+                      </button>
                     </>
                   ) : (
                     <>
@@ -815,7 +962,9 @@ export default function App() {
                   questions={activeAnalysis.interviewQuestions}
                   history={activeAnalysis.interviewHistory}
                   onHistoryUpdated={handleInterviewHistoryUpdated}
-                  onRegenerateQuestions={handleRegenerateQuestions}
+                  onRegenerateQuestions={() =>
+                    handleRegenerateQuestions(activeAnalysis.interviewQuestions.length > 0)
+                  }
                   regenerating={regeneratingQs}
                 />
               )}

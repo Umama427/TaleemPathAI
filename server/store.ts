@@ -45,7 +45,7 @@ function loadStore(): StoreSchema {
 
 function persistStore(store: StoreSchema): void {
   ensureDataDir();
-  const tmpPath = `${STORE_PATH}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${STORE_PATH}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpPath, STORE_PATH);
   cachedStore = store;
@@ -125,6 +125,29 @@ export function findAnalysisForUser(id: string, userId: string): SavedAnalysis |
   return loadStore().analyses.find((a) => a.id === id && a.userId === userId);
 }
 
+export function findRecentMatchingAnalysis(params: {
+  userId: string;
+  cvText: string;
+  targetGoal: string;
+  maxAgeMs?: number;
+}): SavedAnalysis | undefined {
+  const normalizedGoal = params.targetGoal.trim().toLowerCase();
+  const normalizedCv = params.cvText.trim().slice(0, 15000);
+  const cutoff = Date.now() - (params.maxAgeMs ?? 6 * 60 * 60 * 1000);
+
+  return loadStore()
+    .analyses.filter((a) => a.userId === params.userId)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .find((a) => {
+      const updatedMs = Date.parse(a.updatedAt);
+      if (!Number.isFinite(updatedMs) || updatedMs < cutoff) return false;
+      return (
+        a.targetGoal.trim().toLowerCase() === normalizedGoal &&
+        a.cvText.trim() === normalizedCv
+      );
+    });
+}
+
 export function upsertAnalysis(analysis: SavedAnalysis): void {
   const store = loadStore();
   const idx = store.analyses.findIndex((a) => a.id === analysis.id && a.userId === analysis.userId);
@@ -134,6 +157,26 @@ export function upsertAnalysis(analysis: SavedAnalysis): void {
     store.analyses.push(analysis);
   }
   persistStore(store);
+}
+
+/**
+ * Atomically patches a single analysis record in place so concurrent
+ * Agent 2 (Roadmap) and Agent 3 (Interview) completions never overwrite each other.
+ */
+export function patchAnalysisForUser(
+  id: string,
+  userId: string,
+  updater: (current: SavedAnalysis) => SavedAnalysis,
+): SavedAnalysis | undefined {
+  const store = loadStore();
+  const idx = store.analyses.findIndex((a) => a.id === id && a.userId === userId);
+  if (idx < 0) return undefined;
+  const current = store.analyses[idx];
+  const next = updater({ ...current });
+  next.updatedAt = new Date().toISOString();
+  store.analyses[idx] = next;
+  persistStore(store);
+  return next;
 }
 
 export function deleteAnalysisForUser(id: string, userId: string): boolean {
