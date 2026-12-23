@@ -1,10 +1,8 @@
 import nodemailer from 'nodemailer';
 
 export interface EmailDeliveryResult {
-  deliveryMode: 'email' | 'preview' | 'error';
+  deliveryMode: 'email' | 'error';
   provider: 'resend' | 'smtp' | 'none';
-  previewCode?: string;
-  notice?: string;
   error?: string;
 }
 
@@ -86,7 +84,7 @@ export async function sendVerificationCodeEmail(params: {
       });
       if (!response.ok) {
         const errBody = await response.text();
-        console.error('Resend email delivery failed:', response.status, errBody.slice(0, 300));
+        console.error('Resend email delivery failed with HTTP status:', response.status);
         const isDomainLimit =
           response.status === 403 &&
           (errBody.includes('testing emails') || errBody.includes('verify a domain'));
@@ -100,7 +98,7 @@ export async function sendVerificationCodeEmail(params: {
       }
       return { deliveryMode: 'email', provider: 'resend' };
     } catch (err) {
-      console.error('Resend network error:', err);
+      console.error('Resend network error:', err instanceof Error ? err.name : 'UnknownError');
       return {
         deliveryMode: 'error',
         provider: 'resend',
@@ -135,7 +133,7 @@ export async function sendVerificationCodeEmail(params: {
       });
       return { deliveryMode: 'email', provider: 'smtp' };
     } catch (err) {
-      console.error('SMTP email delivery failed:', err);
+      console.error('SMTP email delivery failed:', err instanceof Error ? err.name : 'UnknownError');
       return {
         deliveryMode: 'error',
         provider: 'smtp',
@@ -146,11 +144,10 @@ export async function sendVerificationCodeEmail(params: {
   }
 
   return {
-    deliveryMode: 'preview',
+    deliveryMode: 'error',
     provider: 'none',
-    previewCode: params.code,
-    notice:
-      'Live email delivery is not configured yet (add RESEND_API_KEY or SMTP settings in .env / Settings > Secrets). Use the verification code below to continue testing.',
+    error:
+      'Live email delivery is not configured on the server. Add RESEND_API_KEY or SMTP settings in .env / Settings > Secrets so 6-digit verification codes can be delivered securely.',
   };
 }
 

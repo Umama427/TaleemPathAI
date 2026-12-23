@@ -1,3 +1,11 @@
+export type GroundingStatus = 'live_grounded' | 'cached' | 'fallback_no_search';
+
+export type GroundingFallbackReason =
+  | 'search_quota_exhausted'
+  | 'search_rate_limited'
+  | 'search_unavailable'
+  | 'no_citations_returned';
+
 export interface PublicUser {
   id: string;
   fullName: string;
@@ -22,7 +30,10 @@ export interface GapReport {
   actionableTip: string;
   verifiedSources: GroundedSource[];
   groundingMode?: 'google_search' | 'standard_ai';
+  groundingStatus?: GroundingStatus;
+  groundingFallbackReason?: GroundingFallbackReason;
   groundingNote?: string;
+  retryAfterSeconds?: number;
 }
 
 export interface RoadmapWeek {
@@ -43,7 +54,10 @@ export interface RoadmapReport {
   recommendedCertifications: Array<{ name: string; provider: string; url?: string }>;
   verifiedSources: GroundedSource[];
   groundingMode?: 'google_search' | 'standard_ai';
+  groundingStatus?: GroundingStatus;
+  groundingFallbackReason?: GroundingFallbackReason;
   groundingNote?: string;
+  retryAfterSeconds?: number;
 }
 
 export interface InterviewQuestion {
@@ -82,6 +96,7 @@ export interface SavedAnalysis {
   roadmapReport: RoadmapReport | null;
   interviewQuestions: InterviewQuestion[];
   interviewHistory: InterviewRecord[];
+  groundingStatus?: GroundingStatus;
   createdAt: string;
   updatedAt: string;
 }
@@ -94,6 +109,9 @@ export interface AnalysisSummary {
   matchScore: number;
   hasRoadmap: boolean;
   interviewCount: number;
+  groundingStatus: GroundingStatus;
+  verifiedSourceCount: number;
+  linksVerified: boolean;
   createdAt: string;
   updatedAt: string;
 }

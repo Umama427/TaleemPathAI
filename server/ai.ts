@@ -3,6 +3,8 @@ import { GoogleGenAI } from '@google/genai';
 import type {
   GapReport,
   GroundedSource,
+  GroundingFallbackReason,
+  GroundingStatus,
   InterviewEvaluation,
   RoadmapReport,
 } from './types.ts';
@@ -41,8 +43,14 @@ const MAX_CONCURRENT_GEMINI_CALLS = 1;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 const SEARCH_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes when search-grounding quota hits 429
 
+const SEARCH_QUOTA_NOTE =
+  'Google Search grounding quota is exhausted on this API key right now. Generated in fast AI fallback mode with zero fabricated URLs.';
+const SEARCH_RATE_LIMIT_NOTE =
+  'Google Search grounding hit a temporary per-minute rate limit. Generated in fast AI fallback mode with zero fabricated URLs.';
 const SEARCH_UNAVAILABLE_NOTE =
-  'Generated in fast AI mode because the live Google Search grounding quota is temporarily exhausted on this API key. No web citations or URLs were fabricated.';
+  'Live Google Search grounding was temporarily unavailable. Generated in fast AI fallback mode with zero fabricated URLs.';
+const NO_CITATIONS_NOTE =
+  'Search completed without verifiable web citations. Links were withheld so no unverified URLs are shown.';
 
 // -----------------------------------------------------------------------------
 // Structured AI Error Type
@@ -548,7 +556,9 @@ Return ONLY valid JSON:
       let rawText = '';
       let verifiedSources: GroundedSource[] = [];
       let groundingMode: 'google_search' | 'standard_ai' = 'google_search';
+      let groundingFallbackReason: GroundingFallbackReason | undefined;
       let groundingNote: string | undefined;
+      let groundingRetryAfterSeconds: number | undefined;
 
       // Attempt 1: Live Google Search grounding (fast fail if quota is exhausted)
       if (isSearchGroundingAvailable()) {
@@ -572,22 +582,39 @@ Return ONLY valid JSON:
           });
           rawText = interaction.output_text || '';
           verifiedSources = extractGroundedSources(interaction.steps);
+          if (rawText && verifiedSources.length === 0) {
+            groundingFallbackReason = 'no_citations_returned';
+            groundingNote = NO_CITATIONS_NOTE;
+          }
         } catch (err) {
           const classified = classifyGeminiError(err);
-          if (classified.code === 'RATE_LIMITED' || classified.code === 'QUOTA_EXHAUSTED') {
+          if (classified.code === 'QUOTA_EXHAUSTED') {
             markSearchGroundingCooldown(classified.retryAfterSeconds);
             groundingMode = 'standard_ai';
-            groundingNote = SEARCH_UNAVAILABLE_NOTE;
+            groundingFallbackReason = 'search_quota_exhausted';
+            groundingNote = SEARCH_QUOTA_NOTE;
+          } else if (classified.code === 'RATE_LIMITED') {
+            markSearchGroundingCooldown(classified.retryAfterSeconds);
+            groundingMode = 'standard_ai';
+            groundingFallbackReason = 'search_rate_limited';
+            groundingRetryAfterSeconds = classified.retryAfterSeconds;
+            groundingNote = SEARCH_RATE_LIMIT_NOTE;
           } else if (classified.code === 'INVALID_API_KEY' || classified.code === 'MISSING_API_KEY') {
             throw classified;
           } else {
             groundingMode = 'standard_ai';
+            groundingFallbackReason = 'search_unavailable';
             groundingNote = SEARCH_UNAVAILABLE_NOTE;
           }
         }
       } else {
         groundingMode = 'standard_ai';
-        groundingNote = SEARCH_UNAVAILABLE_NOTE;
+        groundingFallbackReason = 'search_rate_limited';
+        groundingRetryAfterSeconds = Math.max(
+          1,
+          Math.ceil((searchGroundingCooldownUntil - Date.now()) / 1000),
+        );
+        groundingNote = SEARCH_RATE_LIMIT_NOTE;
       }
 
       // Attempt 2 (only if search grounding was throttled/unavailable): Fast structured AI analysis
@@ -647,8 +674,14 @@ Return ONLY valid JSON matching the schema.`;
         rawText = interaction.output_text || '';
         verifiedSources = [];
         groundingMode = 'standard_ai';
-        groundingNote = SEARCH_UNAVAILABLE_NOTE;
+        groundingFallbackReason = groundingFallbackReason || 'search_unavailable';
+        groundingNote = groundingNote || SEARCH_UNAVAILABLE_NOTE;
       }
+
+      const groundingStatus: GroundingStatus =
+        groundingMode === 'google_search' && verifiedSources.length > 0
+          ? 'live_grounded'
+          : 'fallback_no_search';
 
       const parsed = parseJsonObject<Partial<GapReport>>(rawText);
       const rawScore = Number(parsed.matchScore);
@@ -680,7 +713,10 @@ Return ONLY valid JSON matching the schema.`;
         ),
         verifiedSources,
         groundingMode,
+        groundingStatus,
+        groundingFallbackReason,
         groundingNote,
+        retryAfterSeconds: groundingRetryAfterSeconds,
       };
     },
     { useCache: !params.forceRefresh },
@@ -726,7 +762,9 @@ CV EXCERPT: ${cvExcerpt}`;
       let rawText = '';
       let freshSources: GroundedSource[] = [];
       let groundingMode: 'google_search' | 'standard_ai' = 'google_search';
+      let groundingFallbackReason: GroundingFallbackReason | undefined;
       let groundingNote: string | undefined;
+      let groundingRetryAfterSeconds: number | undefined;
 
       if (isSearchGroundingAvailable()) {
         const groundedPrompt = `
@@ -771,19 +809,37 @@ Return ONLY valid JSON:
           });
           rawText = interaction.output_text || '';
           freshSources = extractGroundedSources(interaction.steps);
+          if (rawText && freshSources.length === 0 && params.gapReport.verifiedSources.length === 0) {
+            groundingFallbackReason = 'no_citations_returned';
+            groundingNote = NO_CITATIONS_NOTE;
+          }
         } catch (err) {
           const classified = classifyGeminiError(err);
-          if (classified.code === 'RATE_LIMITED' || classified.code === 'QUOTA_EXHAUSTED') {
+          if (classified.code === 'QUOTA_EXHAUSTED') {
             markSearchGroundingCooldown(classified.retryAfterSeconds);
+            groundingFallbackReason = 'search_quota_exhausted';
+            groundingNote = SEARCH_QUOTA_NOTE;
+          } else if (classified.code === 'RATE_LIMITED') {
+            markSearchGroundingCooldown(classified.retryAfterSeconds);
+            groundingFallbackReason = 'search_rate_limited';
+            groundingRetryAfterSeconds = classified.retryAfterSeconds;
+            groundingNote = SEARCH_RATE_LIMIT_NOTE;
           } else if (classified.code === 'INVALID_API_KEY' || classified.code === 'MISSING_API_KEY') {
             throw classified;
+          } else {
+            groundingFallbackReason = 'search_unavailable';
+            groundingNote = SEARCH_UNAVAILABLE_NOTE;
           }
           groundingMode = 'standard_ai';
-          groundingNote = SEARCH_UNAVAILABLE_NOTE;
         }
       } else {
         groundingMode = 'standard_ai';
-        groundingNote = SEARCH_UNAVAILABLE_NOTE;
+        groundingFallbackReason = 'search_rate_limited';
+        groundingRetryAfterSeconds = Math.max(
+          1,
+          Math.ceil((searchGroundingCooldownUntil - Date.now()) / 1000),
+        );
+        groundingNote = SEARCH_RATE_LIMIT_NOTE;
       }
 
       if (!rawText) {
@@ -858,7 +914,8 @@ Return ONLY valid JSON matching the schema.`;
         });
         rawText = interaction.output_text || '';
         groundingMode = 'standard_ai';
-        groundingNote = SEARCH_UNAVAILABLE_NOTE;
+        groundingFallbackReason = groundingFallbackReason || 'search_unavailable';
+        groundingNote = groundingNote || SEARCH_UNAVAILABLE_NOTE;
       }
 
       const mergedSources = [...freshSources, ...params.gapReport.verifiedSources].filter(
@@ -867,7 +924,8 @@ Return ONLY valid JSON matching the schema.`;
       const parsed = parseJsonObject<Partial<RoadmapReport>>(rawText);
 
       // In standard_ai fallback mode, drop any URLs to guarantee zero fabricated links.
-      const allowUrls = groundingMode === 'google_search';
+      const allowUrls = groundingMode === 'google_search' && mergedSources.length > 0;
+      const groundingStatus: GroundingStatus = allowUrls ? 'live_grounded' : 'fallback_no_search';
 
       const weeks = Array.isArray(parsed.weeks)
         ? parsed.weeks.slice(0, 6).map((w) => ({
@@ -900,7 +958,10 @@ Return ONLY valid JSON matching the schema.`;
         recommendedCertifications,
         verifiedSources: mergedSources.slice(0, 12),
         groundingMode,
+        groundingStatus,
+        groundingFallbackReason,
         groundingNote,
+        retryAfterSeconds: groundingRetryAfterSeconds,
       };
     },
     { useCache: !params.forceRefresh },

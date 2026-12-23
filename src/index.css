@@ -129,3 +129,51 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(71, 85, 105, 0.45);
 }
+
+/* Print / Save-as-PDF layout polish */
+@page {
+  margin: 16mm 14mm 18mm;
+}
+
+@media print {
+  body,
+  .glass-canvas {
+    background: #ffffff !important;
+    background-image: none !important;
+  }
+
+  header.glass-nav,
+  aside,
+  button,
+  .no-print {
+    display: none !important;
+  }
+
+  .glass-panel,
+  .glass-panel-strong,
+  .print-card {
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    box-shadow: none !important;
+    border: 1px solid #cbd5e1 !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .print-heading {
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+
+  #recommended-capstone {
+    margin-top: 24px !important;
+    padding-top: 20px !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+}

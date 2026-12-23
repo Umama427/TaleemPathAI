@@ -28,17 +28,83 @@ import {
   type AgentStageErrors,
 } from './components/PipelineTracker';
 import { SidebarControls } from './components/SidebarControls';
-import { api, setAuthToken } from './lib/api';
+import { api, ApiError, setAuthToken } from './lib/api';
 import { downloadRoadmapPdf } from './lib/exportPdf';
 import { GOAL_PRESETS, SAMPLE_CV_FILENAME, SAMPLE_CV_TEXT } from './lib/sampleCv';
 import type {
   AgentStageStatus,
   AnalysisSummary,
+  GroundingStatus,
   InterviewRecord,
   PublicUser,
   SavedAnalysis,
   WorkspaceTab,
 } from './types';
+
+interface ActiveAlert {
+  kind: 'quota_exhausted' | 'rate_limited' | 'error';
+  message: string;
+  retryStage?: 'agent1' | 'agent2' | 'agent3';
+}
+
+function getEffectiveGroundingStatus(
+  analysis: SavedAnalysis | null,
+  reusedAgent1?: boolean,
+): GroundingStatus {
+  if (!analysis) return 'fallback_no_search';
+  if (reusedAgent1 || analysis.groundingStatus === 'cached') return 'cached';
+  if (analysis.groundingStatus) return analysis.groundingStatus;
+  if (analysis.gapReport.groundingStatus) return analysis.gapReport.groundingStatus;
+  return analysis.gapReport.groundingMode === 'google_search' &&
+    analysis.gapReport.verifiedSources.length > 0
+    ? 'live_grounded'
+    : 'fallback_no_search';
+}
+
+function getFallbackReasonHeading(reason?: string): string {
+  switch (reason) {
+    case 'search_quota_exhausted':
+      return 'Google Search grounding quota exhausted — fallback mode active';
+    case 'search_rate_limited':
+      return 'Google Search grounding rate-limited — fallback mode active';
+    case 'no_citations_returned':
+      return 'No verifiable web citations returned';
+    default:
+      return 'Google Search grounding unavailable — fallback mode active';
+  }
+}
+
+function getHistoryStatusLabel(item: AnalysisSummary): {
+  label: string;
+  detail: string;
+  className: string;
+} {
+  if (item.groundingStatus === 'cached') {
+    return item.linksVerified
+      ? {
+          label: 'Cached · verified',
+          detail: `${item.verifiedSourceCount} verified links`,
+          className: 'text-blue-700',
+        }
+      : {
+          label: 'Cached · unverified',
+          detail: 'No verified links',
+          className: 'text-amber-700',
+        };
+  }
+  if (item.groundingStatus === 'live_grounded' && item.linksVerified) {
+    return {
+      label: 'Live grounded',
+      detail: `${item.verifiedSourceCount} verified links`,
+      className: 'text-emerald-700',
+    };
+  }
+  return {
+    label: 'Fallback (no search)',
+    detail: 'No verified links',
+    className: 'text-amber-700',
+  };
+}
 
 function safeExternalUrl(url?: string): string | undefined {
   if (!url) return undefined;
@@ -76,7 +142,48 @@ export default function App() {
   // Saved history & feedback
   const [historyList, setHistoryList] = useState<AnalysisSummary[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [bannerError, setBannerError] = useState('');
+  const [bannerAlert, setBannerAlert] = useState<ActiveAlert | null>(null);
+  const [retryCountdown, setRetryCountdown] = useState(0);
+
+  const setBannerError = (message: string) => {
+    setBannerAlert(message ? { kind: 'error', message } : null);
+    if (!message) setRetryCountdown(0);
+  };
+
+  const setBannerFromError = (err: unknown, fallback: string, retryStage?: 'agent1' | 'agent2' | 'agent3') => {
+    if (err instanceof ApiError && err.code === 'QUOTA_EXHAUSTED') {
+      setRetryCountdown(0);
+      setBannerAlert({
+        kind: 'quota_exhausted',
+        message: err.message,
+      });
+      return;
+    }
+    if (err instanceof ApiError && (err.code === 'RATE_LIMITED' || err.status === 429)) {
+      const waitSec = Math.max(1, Math.min(120, Math.ceil(err.retryAfterSeconds ?? 15)));
+      setRetryCountdown(waitSec);
+      setBannerAlert({
+        kind: 'rate_limited',
+        message: err.message,
+        retryStage,
+      });
+      return;
+    }
+    setRetryCountdown(0);
+    setBannerAlert({
+      kind: 'error',
+      message: err instanceof Error ? err.message : fallback,
+      retryStage,
+    });
+  };
+
+  useEffect(() => {
+    if (retryCountdown <= 0) return;
+    const timer = window.setInterval(() => {
+      setRetryCountdown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [retryCountdown]);
 
   const finalTargetGoal =
     goalPreset === 'Custom Target'
@@ -163,7 +270,7 @@ export default function App() {
         err instanceof Error ? err.message : 'Verified roadmap generation failed. Please retry.';
       setAgent2Status('error');
       setAgentErrors((prev) => ({ ...prev, agent2: message }));
-      return { ok: false as const, message };
+      return { ok: false as const, message, error: err };
     }
   };
 
@@ -190,7 +297,7 @@ export default function App() {
         err instanceof Error ? err.message : 'Could not generate interview questions. Please retry.';
       setAgent3Status('error');
       setAgentErrors((prev) => ({ ...prev, agent3: message }));
-      return { ok: false as const, message };
+      return { ok: false as const, message, error: err };
     }
   };
 
@@ -235,18 +342,23 @@ export default function App() {
       ]);
 
       const failures: string[] = [];
+      let prioritizedErr: { err: unknown; stage: 'agent2' | 'agent3' } | null = null;
       if (res2.status === 'fulfilled' && !res2.value.ok) {
         failures.push(`Roadmap: ${res2.value.message}`);
+        prioritizedErr = { err: res2.value.error, stage: 'agent2' };
       } else if (res2.status === 'rejected') {
         failures.push('Roadmap generation failed.');
       }
       if (res3.status === 'fulfilled' && !res3.value.ok) {
         failures.push(`Interview prep: ${res3.value.message}`);
+        if (!prioritizedErr) prioritizedErr = { err: res3.value.error, stage: 'agent3' };
       } else if (res3.status === 'rejected') {
         failures.push('Interview question generation failed.');
       }
 
-      if (failures.length > 0) {
+      if (prioritizedErr && prioritizedErr.err instanceof ApiError && (prioritizedErr.err.code === 'QUOTA_EXHAUSTED' || prioritizedErr.err.code === 'RATE_LIMITED')) {
+        setBannerFromError(prioritizedErr.err, failures.join(' · '), prioritizedErr.stage);
+      } else if (failures.length > 0) {
         setBannerError(
           `Skill-gap analysis saved. ${failures.join(' · ')} Use "Retry step" on any failed stage above.`,
         );
@@ -258,7 +370,7 @@ export default function App() {
         err instanceof Error ? err.message : 'Analysis pipeline failed. Please try again.';
       setAgent1Status('error');
       setAgentErrors({ agent1: message });
-      setBannerError(message);
+      setBannerFromError(err, message, 'agent1');
     } finally {
       setRunningPipeline(false);
     }
@@ -271,7 +383,7 @@ export default function App() {
     try {
       const result = await runAgent2Task(activeAnalysis.id, forceRefresh);
       if (!result.ok) {
-        setBannerError(`Roadmap retry failed: ${result.message}`);
+        setBannerFromError(result.error, `Roadmap retry failed: ${result.message}`, 'agent2');
       } else {
         await refreshHistory();
       }
@@ -287,7 +399,7 @@ export default function App() {
     try {
       const result = await runAgent3Task(activeAnalysis.id, forceRefresh);
       if (!result.ok) {
-        setBannerError(`Interview prep retry failed: ${result.message}`);
+        setBannerFromError(result.error, `Interview prep retry failed: ${result.message}`, 'agent3');
       } else {
         await refreshHistory();
       }
@@ -346,6 +458,19 @@ export default function App() {
         (src, idx, arr) => arr.findIndex((x) => x.url === src.url) === idx,
       )
     : [];
+
+  const effectiveGroundingStatus = getEffectiveGroundingStatus(activeAnalysis, reusedFlags.agent1);
+  const isFallbackNoSearch =
+    Boolean(activeAnalysis) &&
+    (activeAnalysis?.gapReport.groundingStatus === 'fallback_no_search' ||
+      activeAnalysis?.gapReport.groundingMode === 'standard_ai' ||
+      allSources.length === 0);
+  const activeFallbackNote =
+    activeAnalysis?.roadmapReport?.groundingNote || activeAnalysis?.gapReport.groundingNote;
+  const activeFallbackReason =
+    activeAnalysis?.roadmapReport?.groundingFallbackReason ||
+    activeAnalysis?.gapReport.groundingFallbackReason;
+  const isCachedResult = effectiveGroundingStatus === 'cached';
 
   const navItems: Array<{ id: WorkspaceTab; label: string }> = [
     { id: 'analysis', label: 'Skill Gaps' },
@@ -522,6 +647,7 @@ export default function App() {
             agent2={agent2Status}
             agent3={agent3Status}
             matchScore={activeAnalysis?.gapReport.matchScore ?? null}
+            verifiedSourceCount={allSources.length}
             errors={agentErrors}
             reusedCache={reusedFlags}
             disabled={runningPipeline || regeneratingRoadmap || regeneratingQs}
@@ -532,18 +658,66 @@ export default function App() {
             }}
           />
 
-          {/* Error Notice */}
-          {bannerError && (
+          {/* Distinct Quota / Rate-Limit / Error Banner */}
+          {bannerAlert && (
             <div
               role="alert"
-              className="rounded-2xl bg-red-50/90 border border-red-200/80 px-4 py-3.5 text-sm text-red-800 flex items-start gap-2.5"
+              className={`rounded-2xl border px-4 py-3.5 text-sm flex items-start gap-2.5 ${
+                bannerAlert.kind === 'rate_limited'
+                  ? 'bg-amber-50/95 border-amber-300/80 text-amber-950'
+                  : 'bg-red-50/95 border-red-200/85 text-red-900'
+              }`}
             >
-              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-red-600" />
-              <span className="flex-1">{bannerError}</span>
+              <AlertCircle
+                className={`w-4 h-4 mt-0.5 shrink-0 ${
+                  bannerAlert.kind === 'rate_limited' ? 'text-amber-600' : 'text-red-600'
+                }`}
+              />
+              <div className="flex-1 space-y-1">
+                <div className="font-semibold">
+                  {bannerAlert.kind === 'quota_exhausted'
+                    ? 'Daily Gemini quota exhausted'
+                    : bannerAlert.kind === 'rate_limited'
+                      ? 'Temporary per-minute rate limit (HTTP 429)'
+                      : 'Request paused'}
+                </div>
+                <p className="text-xs sm:text-[13px] leading-relaxed">{bannerAlert.message}</p>
+                {bannerAlert.kind === 'quota_exhausted' && (
+                  <p className="text-xs text-red-800/90">
+                    Automatic retries are stopped to protect your quota. Upgrade billing in Google AI Studio or retry after the daily reset.
+                  </p>
+                )}
+                {bannerAlert.kind === 'rate_limited' && (
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <span className="font-mono text-xs font-semibold tabular-nums text-amber-800">
+                      {retryCountdown > 0 ? `Retry available in ${retryCountdown}s` : 'Ready to retry now'}
+                    </span>
+                    {bannerAlert.retryStage && (
+                      <button
+                        type="button"
+                        disabled={retryCountdown > 0 || runningPipeline || regeneratingRoadmap || regeneratingQs}
+                        onClick={() => {
+                          if (bannerAlert.retryStage === 'agent1') handleRunPipeline(false);
+                          else if (bannerAlert.retryStage === 'agent2') handleRetryRoadmap(false);
+                          else handleRegenerateQuestions(false);
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-amber-900 bg-white/85 hover:bg-white border border-amber-300 rounded-lg px-2.5 py-1 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Retry step</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setBannerError('')}
-                className="text-xs font-semibold text-red-700 hover:text-red-900 shrink-0"
+                className={`text-xs font-semibold shrink-0 ${
+                  bannerAlert.kind === 'rate_limited'
+                    ? 'text-amber-800 hover:text-amber-950'
+                    : 'text-red-700 hover:text-red-900'
+                }`}
               >
                 Dismiss
               </button>
@@ -587,44 +761,46 @@ export default function App() {
               ) : (
                 <div className="space-y-5">
                   {/* Executive Summary Card */}
-                  <section className="glass-panel-strong rounded-3xl p-6 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-6">
+                  <section className="glass-panel-strong print-card rounded-3xl p-6 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-6">
                     <div className="space-y-2.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                         <span
                           className={`font-semibold ${
-                            activeAnalysis.gapReport.groundingMode === 'standard_ai'
+                            isFallbackNoSearch
                               ? 'text-amber-700'
-                              : 'text-blue-700'
+                              : isCachedResult
+                                ? 'text-blue-700'
+                                : 'text-emerald-700'
                           }`}
                         >
-                          {activeAnalysis.gapReport.groundingMode === 'standard_ai'
-                            ? 'Fast AI Analysis'
-                            : 'Verified Benchmark'}
+                          {isCachedResult
+                            ? allSources.length > 0
+                              ? 'Cached result · Verified links'
+                              : 'Cached result · Unverified fallback'
+                            : isFallbackNoSearch
+                              ? 'Fallback mode (no live search)'
+                              : 'Live Google Search grounded'}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>{activeAnalysis.cvFilename}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">
-                          {activeAnalysis.gapReport.verifiedSources.length > 0
-                            ? `${activeAnalysis.gapReport.verifiedSources.length} web sources cited`
-                            : 'Search quota paused'}
+                          {allSources.length > 0
+                            ? `${allSources.length} web sources cited`
+                            : '0 verified web links'}
                         </span>
-                        {reusedFlags.agent1 && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <button
-                              type="button"
-                              onClick={() => handleRunPipeline(true)}
-                              disabled={runningPipeline}
-                              className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-900 cursor-pointer disabled:opacity-50"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              <span>Run fresh check</span>
-                            </button>
-                          </>
-                        )}
+                        <span aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRunPipeline(true)}
+                          disabled={runningPipeline}
+                          className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-900 cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Run fresh check</span>
+                        </button>
                       </div>
-                      <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-900 leading-snug">
+                      <h2 className="font-display print-heading text-xl sm:text-2xl font-bold text-slate-900 leading-snug">
                         {activeAnalysis.targetGoal}
                       </h2>
                       <p className="text-sm text-slate-700 leading-relaxed max-w-3xl">
@@ -634,10 +810,15 @@ export default function App() {
                         <span className="font-semibold text-slate-800">Market context:</span>{' '}
                         {activeAnalysis.gapReport.marketContext}
                       </p>
-                      {activeAnalysis.gapReport.groundingNote && (
-                        <p className="text-[11px] text-amber-800 bg-amber-50/80 border border-amber-200/70 rounded-xl px-3 py-1.5 inline-block">
-                          {activeAnalysis.gapReport.groundingNote}
-                        </p>
+                      {isFallbackNoSearch && (activeFallbackNote || activeAnalysis.gapReport.groundingNote) && (
+                        <div className="rounded-xl bg-amber-50/90 border border-amber-200/80 px-3.5 py-2.5 text-xs text-amber-900 space-y-0.5 max-w-3xl">
+                          <div className="font-semibold">
+                            {getFallbackReasonHeading(activeAnalysis.gapReport.groundingFallbackReason)}
+                          </div>
+                          <p className="leading-relaxed">
+                            {activeAnalysis.gapReport.groundingNote || activeFallbackNote}
+                          </p>
+                        </div>
                       )}
                     </div>
 
@@ -843,6 +1024,7 @@ export default function App() {
                           activeAnalysis.targetGoal,
                           activeAnalysis.gapReport,
                           activeAnalysis.roadmapReport!,
+                          effectiveGroundingStatus,
                         )
                       }
                       className="btn-primary px-5 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
@@ -852,15 +1034,22 @@ export default function App() {
                     </button>
                   </div>
 
-                  {activeAnalysis.roadmapReport.groundingNote && (
-                    <div className="rounded-2xl bg-amber-50/85 border border-amber-200/80 px-4 py-2.5 text-xs text-amber-900">
-                      {activeAnalysis.roadmapReport.groundingNote}
-                    </div>
-                  )}
+                  {activeAnalysis.roadmapReport.groundingStatus !== 'live_grounded' &&
+                    activeAnalysis.roadmapReport.groundingNote && (
+                      <div className="rounded-2xl bg-amber-50/90 border border-amber-200/80 px-4 py-3 text-xs text-amber-900 space-y-0.5">
+                        <div className="font-semibold">
+                          {getFallbackReasonHeading(activeAnalysis.roadmapReport.groundingFallbackReason)}
+                        </div>
+                        <p className="leading-relaxed">{activeAnalysis.roadmapReport.groundingNote}</p>
+                      </div>
+                    )}
 
                   {activeAnalysis.roadmapReport.recommendedCapstoneProject && (
-                    <section className="glass-panel-strong rounded-3xl p-5 sm:p-6 space-y-1.5">
-                      <div className="text-xs font-semibold text-blue-700">
+                    <section
+                      id="recommended-capstone"
+                      className="glass-panel-strong print-card rounded-3xl p-5 sm:p-6 space-y-1.5"
+                    >
+                      <div className="print-heading text-xs font-semibold text-blue-700">
                         Recommended Portfolio Capstone
                       </div>
                       <p className="text-sm sm:text-[15px] text-slate-800 leading-relaxed">
@@ -996,62 +1185,148 @@ export default function App() {
             </>
           )}
 
-          {/* TAB 4: VERIFIED WEB SOURCES & EXTRACTED CV */}
+          {/* TAB 4: SEPARATED VERIFIED CITATIONS, FALLBACK NOTES & PARSED CV */}
           {activeTab === 'sources' && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <section className="glass-panel rounded-3xl p-6 space-y-4">
-                <div className="flex items-center gap-2">
-                  <Globe2 className="w-5 h-5 text-blue-700" />
-                  <h2 className="font-display text-base font-bold text-slate-900">
-                    Verified Web Research Sources ({allSources.length})
+            <div className="space-y-5">
+              {/* Grounding & Cache Summary Header */}
+              <section className="glass-panel-strong rounded-3xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Research Provenance
+                  </div>
+                  <h2 className="font-display text-lg font-bold text-slate-900">
+                    {!activeAnalysis
+                      ? 'No analysis loaded yet'
+                      : isCachedResult
+                        ? allSources.length > 0
+                          ? 'Cached Result · Verified Citations'
+                          : 'Cached Result · Unverified Fallback'
+                        : allSources.length > 0
+                          ? 'Live Google Search Grounded'
+                          : 'Fallback Mode · Search Unavailable'}
                   </h2>
-                </div>
-                {allSources.length === 0 ? (
-                  <p className="text-sm text-slate-600">
-                    {activeAnalysis?.gapReport.groundingMode === 'standard_ai'
-                      ? 'This analysis ran in fast AI mode because the live Google Search grounding quota is temporarily exhausted on this API key. No web citations or URLs were fabricated. Run a fresh check once search quota is available.'
-                      : 'Run an analysis to inspect the live Google Search citations grounding your recommendations.'}
+                  <p className="text-xs text-slate-600">
+                    {!activeAnalysis
+                      ? 'Run an analysis to inspect whether recommendations come from live Google Search citations or fallback mode.'
+                      : isCachedResult
+                        ? 'Loaded from your saved recent analysis to save Gemini API quota. Run a fresh check to query Google Search again.'
+                        : allSources.length > 0
+                          ? 'All external URLs below were returned directly by Google Search grounding during this run.'
+                          : 'This run did not receive verified Google Search citations; URLs are strictly omitted.'}
                   </p>
-                ) : (
-                  <ul className="divide-y divide-slate-200/70">
-                    {allSources.map((src, i) => (
-                      <li key={i} className="py-3 first:pt-0 last:pb-0">
-                        <a
-                          href={src.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="group flex items-start justify-between gap-3"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-sm font-semibold text-slate-900 group-hover:text-blue-700 transition-colors truncate">
-                              {src.title}
-                            </div>
-                            <div className="font-mono text-[11px] text-slate-500 truncate mt-0.5">
-                              {src.domain || src.url}
-                            </div>
-                          </div>
-                          <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-blue-700 shrink-0 mt-0.5" />
-                        </a>
-                      </li>
-                    ))}
-                  </ul>
+                </div>
+                {activeAnalysis && (
+                  <button
+                    type="button"
+                    onClick={() => handleRunPipeline(true)}
+                    disabled={runningPipeline}
+                    className="btn-primary px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Run fresh check</span>
+                  </button>
                 )}
               </section>
 
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                {/* 1. Verified Web Citations */}
+                <section className="glass-panel rounded-3xl p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Globe2 className="w-5 h-5 text-emerald-700" />
+                      <h3 className="font-display text-base font-bold text-slate-900">
+                        Verified Web Citations ({allSources.length})
+                      </h3>
+                    </div>
+                    {allSources.length > 0 && (
+                      <span className="text-[11px] font-semibold text-emerald-700">
+                        Live-verified links
+                      </span>
+                    )}
+                  </div>
+                  {allSources.length === 0 ? (
+                    <p className="text-sm text-slate-600 leading-relaxed">
+                      No verified web URLs are attached to this analysis. External links are shown here only when returned directly by live Google Search grounding.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-slate-200/70">
+                      {allSources.map((src, i) => (
+                        <li key={i} className="py-3 first:pt-0 last:pb-0">
+                          <a
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="group flex items-start justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-sm font-semibold text-slate-900 group-hover:text-blue-700 transition-colors truncate">
+                                {src.title}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500 truncate mt-0.5">
+                                {src.domain || src.url}
+                              </div>
+                            </div>
+                            <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-blue-700 shrink-0 mt-0.5" />
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+
+                {/* 2. Unverified Fallback Notes */}
+                <section className="glass-panel rounded-3xl p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {isFallbackNoSearch ? (
+                        <AlertCircle className="w-5 h-5 text-amber-600" />
+                      ) : (
+                        <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                      )}
+                      <h3 className="font-display text-base font-bold text-slate-900">
+                        Fallback Notes &amp; Verification Status
+                      </h3>
+                    </div>
+                  </div>
+                  {!activeAnalysis ? (
+                    <p className="text-sm text-slate-600">
+                      Any grounding fallbacks or search quota notices will appear separately here—never mixed with verified citations.
+                    </p>
+                  ) : isFallbackNoSearch ? (
+                    <div className="rounded-2xl bg-amber-50/90 border border-amber-200/80 p-4 space-y-1.5 text-sm text-amber-950">
+                      <div className="font-semibold text-xs uppercase tracking-wide text-amber-800">
+                        {getFallbackReasonHeading(activeFallbackReason)}
+                      </div>
+                      <p className="text-xs sm:text-[13px] leading-relaxed">
+                        {activeFallbackNote ||
+                          'Live Google Search grounding was unavailable during this analysis. Guidance was generated using standard AI reasoning with zero fabricated URLs or deadlines.'}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl bg-emerald-50/85 border border-emerald-200/80 p-4 text-xs sm:text-[13px] text-emerald-900 leading-relaxed">
+                      No fallback occurred for this analysis. Your recommendations and roadmap links are grounded in the verified web citations listed on the left.
+                    </div>
+                  )}
+                </section>
+              </div>
+
+              {/* 3. Parsed Resume Text */}
               <section className="glass-panel rounded-3xl p-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <FileText className="w-5 h-5 text-blue-700" />
-                    <h2 className="font-display text-base font-bold text-slate-900">
-                      Parsed CV Text
-                    </h2>
+                    <h3 className="font-display text-base font-bold text-slate-900">
+                      Parsed Resume Text
+                    </h3>
                   </div>
                   {cvFilename && (
-                    <span className="text-xs text-slate-500 truncate max-w-[180px]">{cvFilename}</span>
+                    <span className="text-xs text-slate-500 truncate max-w-[220px]">
+                      {cvFilename} {cvText ? `· ${cvText.length.toLocaleString()} chars` : ''}
+                    </span>
                   )}
                 </div>
                 {cvText ? (
-                  <pre className="whitespace-pre-wrap font-mono text-xs text-slate-700 leading-relaxed bg-white/60 border border-slate-200/70 rounded-2xl p-4 max-h-[420px] overflow-y-auto">
+                  <pre className="whitespace-pre-wrap font-mono text-xs text-slate-700 leading-relaxed bg-white/60 border border-slate-200/70 rounded-2xl p-4 max-h-[380px] overflow-y-auto">
                     {cvText}
                   </pre>
                 ) : (
@@ -1091,50 +1366,60 @@ export default function App() {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {historyList.map((item) => (
-                    <div
-                      key={item.id}
-                      className="glass-panel rounded-2xl p-5 flex flex-col justify-between gap-4"
-                    >
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-3">
-                          <span className="font-mono text-sm font-bold text-[#0F3D6E] tabular-nums">
-                            {item.matchScore}% match
-                          </span>
-                          <span className="text-xs text-slate-500">
-                            {new Date(item.updatedAt).toLocaleDateString()}
-                          </span>
+                  {historyList.map((item) => {
+                    const statusMeta = getHistoryStatusLabel(item);
+                    return (
+                      <div
+                        key={item.id}
+                        className="glass-panel rounded-2xl p-5 flex flex-col justify-between gap-4"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="font-mono text-sm font-bold text-[#0F3D6E] tabular-nums">
+                              {item.matchScore}% match
+                            </span>
+                            <span className={`text-[11px] font-semibold ${statusMeta.className}`}>
+                              {statusMeta.label}
+                            </span>
+                          </div>
+                          <h3 className="font-display text-base font-bold text-slate-900 leading-snug">
+                            {item.targetGoal}
+                          </h3>
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                            <span className="truncate max-w-[160px]">{item.cvFilename}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{statusMeta.detail}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{item.hasRoadmap ? 'Roadmap saved' : 'Skill gap only'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{item.interviewCount} answers graded</span>
+                          </div>
                         </div>
-                        <h3 className="font-display text-base font-bold text-slate-900 leading-snug">
-                          {item.targetGoal}
-                        </h3>
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                          <span className="truncate max-w-[180px]">{item.cvFilename}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{item.hasRoadmap ? 'Roadmap saved' : 'Skill gap only'}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{item.interviewCount} answers graded</span>
+                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70">
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => handleLoadSavedAnalysis(item.id)}
+                              className="text-xs font-semibold text-blue-700 hover:text-blue-900 cursor-pointer"
+                            >
+                              Open analysis
+                            </button>
+                            <span className="text-[11px] text-slate-400">
+                              {new Date(item.updatedAt).toLocaleDateString()}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSavedAnalysis(item.id)}
+                            aria-label={`Delete ${item.targetGoal}`}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50/70 transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
-                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70">
-                        <button
-                          type="button"
-                          onClick={() => handleLoadSavedAnalysis(item.id)}
-                          className="text-xs font-semibold text-blue-700 hover:text-blue-900"
-                        >
-                          Open analysis
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteSavedAnalysis(item.id)}
-                          aria-label={`Delete ${item.targetGoal}`}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50/70 transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>

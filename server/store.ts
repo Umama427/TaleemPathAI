@@ -2,6 +2,41 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { SavedAnalysis, StoreSchema, StoredSession, StoredUser } from './types.ts';
 
+/**
+ * Storage Abstraction (Local JSON Store -> Pluggable Multi-Tenant DB)
+ * -------------------------------------------------------------------
+ * Development & single-node demos persist data locally in `.data/taleempath-store.json`
+ * (excluded from Git via `.gitignore`, written atomically via temp-file rename with 0600 perms).
+ *
+ * To scale TaleemPath AI for multi-tenant B2B deployments (e.g., universities or career centers),
+ * implement this `StorageAdapter` contract against PostgreSQL, Firestore, or SQLite and swap
+ * the module exports below—no Express route or AI agent code needs to change.
+ */
+export interface StorageAdapter {
+  findUserByEmail(email: string): StoredUser | undefined;
+  findUserById(id: string): StoredUser | undefined;
+  upsertUser(user: StoredUser): void;
+  createSessionRecord(session: StoredSession): void;
+  findSessionByTokenHash(tokenHash: string): StoredSession | undefined;
+  deleteSessionByTokenHash(tokenHash: string): void;
+  deleteSessionsForUser(userId: string): void;
+  listAnalysesForUser(userId: string): SavedAnalysis[];
+  findAnalysisForUser(id: string, userId: string): SavedAnalysis | undefined;
+  findRecentMatchingAnalysis(params: {
+    userId: string;
+    cvText: string;
+    targetGoal: string;
+    maxAgeMs?: number;
+  }): SavedAnalysis | undefined;
+  upsertAnalysis(analysis: SavedAnalysis): void;
+  patchAnalysisForUser(
+    id: string,
+    userId: string,
+    updater: (current: SavedAnalysis) => SavedAnalysis,
+  ): SavedAnalysis | undefined;
+  deleteAnalysisForUser(id: string, userId: string): boolean;
+}
+
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const STORE_PATH = path.resolve(DATA_DIR, 'taleempath-store.json');
 

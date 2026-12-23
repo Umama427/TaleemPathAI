@@ -105,9 +105,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 export interface VerificationDispatchResponse {
   message: string;
   email?: string;
-  deliveryMode: 'email' | 'preview' | 'error';
-  previewCode?: string;
-  notice?: string;
+  deliveryMode: 'email' | 'error';
   expiresInSeconds?: number;
 }
 

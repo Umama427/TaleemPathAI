@@ -24,6 +24,7 @@ interface PipelineTrackerProps {
   agent2: AgentStageStatus;
   agent3: AgentStageStatus;
   matchScore?: number | null;
+  verifiedSourceCount?: number;
   errors?: AgentStageErrors;
   onRetry?: AgentStageRetryHandlers;
   reusedCache?: AgentStageCacheFlags;
@@ -35,6 +36,7 @@ export function PipelineTracker({
   agent2,
   agent3,
   matchScore,
+  verifiedSourceCount,
   errors,
   onRetry,
   reusedCache,
@@ -61,7 +63,12 @@ export function PipelineTracker({
       error: errors?.agent2,
       retry: onRetry?.agent2,
       cached: Boolean(reusedCache?.agent2),
-      meta: agent2 === 'completed' ? 'Sources cited' : null,
+      meta:
+        agent2 === 'completed'
+          ? (verifiedSourceCount ?? 0) > 0
+            ? `${verifiedSourceCount} sources cited`
+            : 'Fallback (no web links)'
+          : null,
     },
     {
       key: 'agent3' as const,
@@ -142,7 +149,7 @@ export function PipelineTracker({
             </p>
             {stage.status === 'completed' && stage.cached && (
               <p className="text-[11px] font-medium text-blue-700/85 mt-1.5">
-                Reused recent saved result
+                Cached result (saved within 6h)
               </p>
             )}
             {stage.status === 'error' && stage.retry && (

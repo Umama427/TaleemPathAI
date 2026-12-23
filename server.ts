@@ -41,7 +41,39 @@ import {
   upsertAnalysis,
   upsertUser,
 } from './server/store.ts';
-import type { InterviewRecord, SavedAnalysis, StoredUser } from './server/types.ts';
+import type { GroundingStatus, InterviewRecord, SavedAnalysis, StoredUser } from './server/types.ts';
+
+function deriveGroundingStatus(analysis: SavedAnalysis): GroundingStatus {
+  if (analysis.groundingStatus) return analysis.groundingStatus;
+  if (analysis.gapReport.groundingStatus) return analysis.gapReport.groundingStatus;
+  return analysis.gapReport.groundingMode === 'google_search' &&
+    analysis.gapReport.verifiedSources.length > 0
+    ? 'live_grounded'
+    : 'fallback_no_search';
+}
+
+function getAllVerifiedSourceCount(analysis: SavedAnalysis): number {
+  const urls = new Set<string>();
+  for (const s of analysis.gapReport.verifiedSources || []) {
+    if (s.url) urls.add(s.url);
+  }
+  for (const s of analysis.roadmapReport?.verifiedSources || []) {
+    if (s.url) urls.add(s.url);
+  }
+  return urls.size;
+}
+
+function safeLogError(label: string, err: unknown): void {
+  if (err instanceof AiServiceError) {
+    console.error(`${label}: ${err.code} (${err.status}) - ${err.message}`);
+    return;
+  }
+  if (err instanceof Error) {
+    console.error(`${label}: ${err.name}`);
+    return;
+  }
+  console.error(`${label}: unexpected error`);
+}
 
 const PORT = Number(process.env.PORT || '3000');
 const isProd = process.env.NODE_ENV === 'production';
@@ -238,18 +270,13 @@ app.post('/api/auth/signup', async (req, res) => {
     }
 
     res.status(201).json({
-      message:
-        delivery.deliveryMode === 'email'
-          ? `We sent a 6-digit verification code to ${email}.`
-          : 'Verification code generated. Enter it below to confirm your account.',
+      message: `We sent a 6-digit verification code to ${email}.`,
       email,
       deliveryMode: delivery.deliveryMode,
-      previewCode: delivery.previewCode,
-      notice: delivery.notice,
       expiresInSeconds: 600,
     });
   } catch (err) {
-    console.error('Signup error:', err);
+    safeLogError('Signup error', err);
     res.status(500).json({ error: 'Unable to create account right now. Please try again.' });
   }
 });
@@ -299,7 +326,7 @@ app.post('/api/auth/verify-email', (req, res) => {
       message: 'Email verified successfully. Welcome to TaleemPath AI.',
     });
   } catch (err) {
-    console.error('Verify email error:', err);
+    safeLogError('Verify email error', err);
     res.status(500).json({ error: 'Unable to verify code right now.' });
   }
 });
@@ -311,7 +338,7 @@ app.post('/api/auth/resend-verification', async (req, res) => {
     if (!user || user.emailVerified) {
       res.json({
         message: 'If this email has a pending signup, a new verification code has been sent.',
-        deliveryMode: isLiveEmailConfigured() ? 'email' : 'preview',
+        deliveryMode: isLiveEmailConfigured() ? 'email' : 'error',
       });
       return;
     }
@@ -341,17 +368,12 @@ app.post('/api/auth/resend-verification', async (req, res) => {
     }
 
     res.json({
-      message:
-        delivery.deliveryMode === 'email'
-          ? `A new 6-digit code was sent to ${user.email}.`
-          : 'A new verification code was generated below.',
+      message: `A new 6-digit code was sent to ${user.email}.`,
       deliveryMode: delivery.deliveryMode,
-      previewCode: delivery.previewCode,
-      notice: delivery.notice,
       expiresInSeconds: 600,
     });
   } catch (err) {
-    console.error('Resend verification error:', err);
+    safeLogError('Resend verification error', err);
     res.status(500).json({ error: 'Unable to resend verification code.' });
   }
 });
@@ -397,8 +419,6 @@ app.post('/api/auth/login', async (req, res) => {
         requiresVerification: true,
         email: user.email,
         deliveryMode: delivery.deliveryMode,
-        previewCode: delivery.previewCode,
-        notice: delivery.notice,
       });
       return;
     }
@@ -409,7 +429,7 @@ app.post('/api/auth/login', async (req, res) => {
       user: toPublicUser(user),
     });
   } catch (err) {
-    console.error('Login error:', err);
+    safeLogError('Login error', err);
     res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
   }
 });
@@ -432,7 +452,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     if (!user || !user.emailVerified) {
       res.json({
         message: 'If an account matches this email, we have sent a 6-digit password reset code.',
-        deliveryMode: isLiveEmailConfigured() ? 'email' : 'preview',
+        deliveryMode: isLiveEmailConfigured() ? 'email' : 'error',
         email,
       });
       return;
@@ -463,18 +483,13 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     }
 
     res.json({
-      message:
-        delivery.deliveryMode === 'email'
-          ? `We sent a 6-digit password reset code to ${user.email}.`
-          : 'Password reset code generated below. Enter it to choose a new password.',
+      message: `We sent a 6-digit password reset code to ${user.email}.`,
       email: user.email,
       deliveryMode: delivery.deliveryMode,
-      previewCode: delivery.previewCode,
-      notice: delivery.notice,
       expiresInSeconds: 600,
     });
   } catch (err) {
-    console.error('Forgot password error:', err);
+    safeLogError('Forgot password error', err);
     res.status(500).json({ error: 'Unable to send reset code right now.' });
   }
 });
@@ -527,7 +542,7 @@ app.post('/api/auth/reset-password', (req, res) => {
       message: 'Your password has been reset successfully. Please sign in with your new password.',
     });
   } catch (err) {
-    console.error('Reset password error:', err);
+    safeLogError('Reset password error', err);
     res.status(500).json({ error: 'Unable to reset password right now.' });
   }
 });
@@ -571,7 +586,7 @@ app.post('/api/cv/extract', requireAuth, (req, res) => {
         charCount: text.length,
       });
     } catch (err) {
-      console.error('CV extract error:', err);
+      safeLogError('CV extract error', err);
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Unable to parse this CV file.',
       });
@@ -603,10 +618,14 @@ app.post('/api/pipeline/analyze', requireAuth, async (req: AuthenticatedRequest,
         targetGoal,
       });
       if (cached) {
+        const cachedAnalysis: SavedAnalysis = {
+          ...cached,
+          groundingStatus: 'cached',
+        };
         res.json({
           analysisId: cached.id,
           gapReport: cached.gapReport,
-          analysis: cached,
+          analysis: cachedAnalysis,
           reusedFromCache: true,
         });
         return;
@@ -614,6 +633,11 @@ app.post('/api/pipeline/analyze', requireAuth, async (req: AuthenticatedRequest,
     }
 
     const gapReport = await runAgent1SkillGap({ cvText, targetGoal, forceRefresh });
+    const groundingStatus: GroundingStatus =
+      gapReport.groundingStatus ||
+      (gapReport.groundingMode === 'google_search' && gapReport.verifiedSources.length > 0
+        ? 'live_grounded'
+        : 'fallback_no_search');
 
     const now = new Date().toISOString();
     const analysisId = crypto.randomUUID();
@@ -624,18 +648,19 @@ app.post('/api/pipeline/analyze', requireAuth, async (req: AuthenticatedRequest,
       targetGoal,
       cvFilename,
       cvText: cvText.slice(0, 15000),
-      gapReport,
+      gapReport: { ...gapReport, groundingStatus },
       roadmapReport: null,
       interviewQuestions: [],
       interviewHistory: [],
+      groundingStatus,
       createdAt: now,
       updatedAt: now,
     };
     upsertAnalysis(record);
 
-    res.json({ analysisId, gapReport, analysis: record, reusedFromCache: false });
+    res.json({ analysisId, gapReport: record.gapReport, analysis: record, reusedFromCache: false });
   } catch (err) {
-    console.error('Agent 1 error:', err);
+    safeLogError('Agent 1 error', err);
     sendAiError(res, err, 'Skill-gap research failed. Please try again.');
   }
 });
@@ -666,10 +691,20 @@ app.post('/api/pipeline/roadmap', requireAuth, async (req: AuthenticatedRequest,
       forceRefresh,
     });
 
-    const updated = patchAnalysisForUser(analysisId, req.authUser!.id, (curr) => ({
-      ...curr,
-      roadmapReport,
-    }));
+    const updated = patchAnalysisForUser(analysisId, req.authUser!.id, (curr) => {
+      const hasVerifiedLinks =
+        curr.gapReport.verifiedSources.length > 0 || roadmapReport.verifiedSources.length > 0;
+      const nextStatus: GroundingStatus =
+        roadmapReport.groundingStatus === 'live_grounded' ||
+        (curr.gapReport.groundingStatus === 'live_grounded' && hasVerifiedLinks)
+          ? 'live_grounded'
+          : 'fallback_no_search';
+      return {
+        ...curr,
+        roadmapReport,
+        groundingStatus: nextStatus,
+      };
+    });
 
     res.json({
       roadmapReport,
@@ -677,7 +712,7 @@ app.post('/api/pipeline/roadmap', requireAuth, async (req: AuthenticatedRequest,
       reusedFromCache: false,
     });
   } catch (err) {
-    console.error('Agent 2 error:', err);
+    safeLogError('Agent 2 error', err);
     sendAiError(res, err, 'Verified roadmap generation failed. Please retry.');
   }
 });
@@ -720,7 +755,7 @@ app.post('/api/interview/questions', requireAuth, async (req: AuthenticatedReque
       reusedFromCache: false,
     });
   } catch (err) {
-    console.error('Agent 3 questions error:', err);
+    safeLogError('Agent 3 questions error', err);
     sendAiError(res, err, 'Could not generate interview questions.');
   }
 });
@@ -767,7 +802,7 @@ app.post('/api/interview/evaluate', requireAuth, async (req: AuthenticatedReques
 
     res.json({ entry, analysis: updated || { ...record, interviewHistory: [...record.interviewHistory, entry] } });
   } catch (err) {
-    console.error('Agent 3 evaluate error:', err);
+    safeLogError('Agent 3 evaluate error', err);
     sendAiError(res, err, 'Could not evaluate your answer.');
   }
 });
@@ -800,7 +835,7 @@ app.post('/api/interview/transcribe', requireAuth, (req, res) => {
       const transcript = await transcribeAudioClip(base64Audio, req.file.mimetype || 'audio/webm');
       res.json({ transcript });
     } catch (err) {
-      console.error('Audio transcription error:', err);
+      safeLogError('Audio transcription error', err);
       sendAiError(res, err, 'Could not transcribe audio clip.');
     }
   });
@@ -808,17 +843,24 @@ app.post('/api/interview/transcribe', requireAuth, (req, res) => {
 
 // Saved Analyses History Routes
 app.get('/api/analyses', requireAuth, (req: AuthenticatedRequest, res) => {
-  const items = listAnalysesForUser(req.authUser!.id).map((a) => ({
-    id: a.id,
-    title: a.title,
-    targetGoal: a.targetGoal,
-    cvFilename: a.cvFilename,
-    matchScore: a.gapReport.matchScore,
-    hasRoadmap: Boolean(a.roadmapReport),
-    interviewCount: a.interviewHistory.length,
-    createdAt: a.createdAt,
-    updatedAt: a.updatedAt,
-  }));
+  const items = listAnalysesForUser(req.authUser!.id).map((a) => {
+    const verifiedSourceCount = getAllVerifiedSourceCount(a);
+    const groundingStatus = deriveGroundingStatus(a);
+    return {
+      id: a.id,
+      title: a.title,
+      targetGoal: a.targetGoal,
+      cvFilename: a.cvFilename,
+      matchScore: a.gapReport.matchScore,
+      hasRoadmap: Boolean(a.roadmapReport),
+      interviewCount: a.interviewHistory.length,
+      groundingStatus,
+      verifiedSourceCount,
+      linksVerified: verifiedSourceCount > 0 && groundingStatus !== 'fallback_no_search',
+      createdAt: a.createdAt,
+      updatedAt: a.updatedAt,
+    };
+  });
   res.json({ analyses: items });
 });
 

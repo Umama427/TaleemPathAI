@@ -38,7 +38,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
-  const [previewInfo, setPreviewInfo] = useState<{ code?: string; notice?: string } | null>(null);
   const [cooldown, setCooldown] = useState(0);
 
   useEffect(() => {
@@ -57,7 +56,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const switchView = (next: AuthView) => {
     clearFeedback();
     setCode('');
-    setPreviewInfo(null);
     setView(next);
   };
 
@@ -77,17 +75,9 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
       onAuthenticated(res.user);
     } catch (err) {
       if (err instanceof ApiError && err.data.requiresVerification) {
-        setPreviewInfo(
-          err.data.previewCode
-            ? {
-                code: String(err.data.previewCode),
-                notice: typeof err.data.notice === 'string' ? err.data.notice : undefined,
-              }
-            : null,
-        );
         setCooldown(45);
         setView('verify-signup');
-        setSuccessMsg('Please confirm your email with the verification code sent to you.');
+        setSuccessMsg('Please confirm your email with the 6-digit verification code sent to your inbox.');
       } else {
         setError(err instanceof Error ? err.message : 'Sign-in failed. Please try again.');
       }
@@ -107,11 +97,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     try {
       const res = await api.signup(fullName.trim(), email.trim(), password);
       setSuccessMsg(res.message);
-      setPreviewInfo(
-        res.deliveryMode === 'preview' && res.previewCode
-          ? { code: res.previewCode, notice: res.notice }
-          : null,
-      );
       setCode('');
       setCooldown(45);
       setView('verify-signup');
@@ -148,11 +133,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     try {
       const res = await api.resendVerification(email.trim());
       setSuccessMsg(res.message);
-      setPreviewInfo(
-        res.deliveryMode === 'preview' && res.previewCode
-          ? { code: res.previewCode, notice: res.notice }
-          : null,
-      );
       setCooldown(45);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not resend code.');
@@ -168,11 +148,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     try {
       const res = await api.forgotPassword(email.trim());
       setSuccessMsg(res.message);
-      setPreviewInfo(
-        res.deliveryMode === 'preview' && res.previewCode
-          ? { code: res.previewCode, notice: res.notice }
-          : null,
-      );
       setCode('');
       setCooldown(45);
       setView('reset');
@@ -201,7 +176,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
       setNewPassword('');
       setConfirmPassword('');
       setCode('');
-      setPreviewInfo(null);
       setView('login');
       setSuccessMsg(res.message);
     } catch (err) {
@@ -368,29 +342,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
               </div>
             )}
 
-            {/* Honest Preview Code Box when live SMTP/Resend isn't configured */}
-            {previewInfo?.code && (view === 'verify-signup' || view === 'reset') && (
-              <div className="mb-5 rounded-2xl bg-sky-50/85 border border-sky-200/80 p-4 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-sky-900">
-                    One-Time Verification Code
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setCode(previewInfo.code || '')}
-                    className="text-xs font-semibold text-blue-700 hover:text-blue-900 underline underline-offset-2 whitespace-nowrap"
-                  >
-                    Fill code
-                  </button>
-                </div>
-                <div className="font-mono text-2xl font-bold tracking-[0.28em] text-[#0F3D6E] tabular-nums">
-                  {previewInfo.code}
-                </div>
-                {previewInfo.notice && (
-                  <p className="text-xs text-sky-800/90 leading-relaxed">{previewInfo.notice}</p>
-                )}
-              </div>
-            )}
+            {/* Feedback Banners only — OTP codes are never rendered in debug banners */}
 
             {/* FORM: LOGIN */}
             {view === 'login' && (
