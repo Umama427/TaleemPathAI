@@ -1,0 +1,6 @@
+{
+  "name": "TaleemPath AI",
+  "description": "AI-powered career, CV skill-gap, scholarship roadmap, and live voice mock interview platform.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

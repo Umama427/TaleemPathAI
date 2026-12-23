@@ -1,0 +1,99 @@
+export interface PublicUser {
+  id: string;
+  fullName: string;
+  email: string;
+  emailVerified: boolean;
+  createdAt: string;
+}
+
+export interface GroundedSource {
+  title: string;
+  url: string;
+  domain?: string;
+}
+
+export interface GapReport {
+  candidateSummary: string;
+  matchScore: number;
+  marketContext: string;
+  existingStrengths: string[];
+  missingSkills: string[];
+  cvWeaknesses: string[];
+  actionableTip: string;
+  verifiedSources: GroundedSource[];
+}
+
+export interface RoadmapWeek {
+  period: string;
+  focus: string;
+  tasks: string[];
+  freeResource: string;
+  resourceUrl?: string;
+  deliverable: string;
+  verificationNote?: string;
+}
+
+export interface RoadmapReport {
+  roadmapTitle: string;
+  overview: string;
+  weeks: RoadmapWeek[];
+  recommendedCapstoneProject: string;
+  recommendedCertifications: Array<{ name: string; provider: string; url?: string }>;
+  verifiedSources: GroundedSource[];
+}
+
+export interface InterviewQuestion {
+  question: string;
+  category: string;
+  focus: string;
+}
+
+export interface InterviewEvaluation {
+  score: number;
+  verdict: string;
+  strengths: string[];
+  improvements: string[];
+  feedback: string;
+  sampleBetterAnswer: string;
+}
+
+export interface InterviewRecord {
+  id: string;
+  qNum: number;
+  question: string;
+  category: string;
+  answer: string;
+  evaluation: InterviewEvaluation;
+  createdAt: string;
+}
+
+export interface SavedAnalysis {
+  id: string;
+  userId: string;
+  title: string;
+  targetGoal: string;
+  cvFilename: string;
+  cvText: string;
+  gapReport: GapReport;
+  roadmapReport: RoadmapReport | null;
+  interviewQuestions: InterviewQuestion[];
+  interviewHistory: InterviewRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnalysisSummary {
+  id: string;
+  title: string;
+  targetGoal: string;
+  cvFilename: string;
+  matchScore: number;
+  hasRoadmap: boolean;
+  interviewCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AgentStageStatus = 'pending' | 'running' | 'completed' | 'error';
+
+export type WorkspaceTab = 'analysis' | 'roadmap' | 'interview' | 'sources' | 'history';

@@ -1,0 +1,89 @@
+import { CheckCircle2, Loader2, AlertCircle } from 'lucide-react';
+import type { AgentStageStatus } from '../types';
+
+interface PipelineTrackerProps {
+  agent1: AgentStageStatus;
+  agent2: AgentStageStatus;
+  agent3: AgentStageStatus;
+  matchScore?: number | null;
+}
+
+export function PipelineTracker({ agent1, agent2, agent3, matchScore }: PipelineTrackerProps) {
+  const stages = [
+    {
+      index: '01',
+      title: 'Skill-Gap Research',
+      detail: 'Checks live web requirements against your CV',
+      status: agent1,
+      meta: typeof matchScore === 'number' && agent1 === 'completed' ? `${matchScore}% fit` : null,
+    },
+    {
+      index: '02',
+      title: 'Verified 8-Week Roadmap',
+      detail: 'Curates real courses, portals, and milestones',
+      status: agent2,
+      meta: agent2 === 'completed' ? 'Sources cited' : null,
+    },
+    {
+      index: '03',
+      title: 'Voice Mock Interview',
+      detail: 'Tailored Q&A with live mic transcription',
+      status: agent3,
+      meta: agent3 === 'completed' ? '5 questions ready' : null,
+    },
+  ];
+
+  const statusMeta = (status: AgentStageStatus) => {
+    switch (status) {
+      case 'completed':
+        return { label: 'Ready', cls: 'text-emerald-700', icon: <CheckCircle2 className="w-4 h-4 text-emerald-600" /> };
+      case 'running':
+        return { label: 'Running', cls: 'text-blue-700', icon: <Loader2 className="w-4 h-4 text-blue-600 animate-spin" /> };
+      case 'error':
+        return { label: 'Retry needed', cls: 'text-red-700', icon: <AlertCircle className="w-4 h-4 text-red-600" /> };
+      default:
+        return { label: 'Waiting', cls: 'text-slate-500', icon: null };
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+      {stages.map((stage) => {
+        const st = statusMeta(stage.status);
+        const activeRing =
+          stage.status === 'running'
+            ? 'ring-2 ring-blue-500/25'
+            : stage.status === 'completed'
+              ? 'bg-white/82'
+              : '';
+        return (
+          <div
+            key={stage.index}
+            className={`glass-panel rounded-2xl p-4 transition-all duration-200 ${activeRing}`}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <span className="font-mono text-xs font-medium text-slate-400 tabular-nums">
+                {stage.index}
+              </span>
+              <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${st.cls}`}>
+                {st.icon}
+                <span>{st.label}</span>
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-baseline justify-between gap-2">
+              <h3 className="font-display text-[15px] font-semibold text-slate-900 leading-snug">
+                {stage.title}
+              </h3>
+              {stage.meta && (
+                <span className="font-mono text-xs font-medium text-slate-600 tabular-nums whitespace-nowrap shrink-0">
+                  {stage.meta}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-600 mt-1 leading-relaxed">{stage.detail}</p>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
