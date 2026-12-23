@@ -121,7 +121,7 @@ function safeExternalUrl(url?: string): string | undefined {
 
 const AGENT1_RETRY_DELAYS_MS = [2_000];
 const AGENT2_RETRY_DELAYS_MS = [2_000, 5_000];
-const AGENT3_RETRY_DELAYS_MS = [2_000];
+const AGENT3_RETRY_DELAYS_MS = [2_500, 6_000];
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));

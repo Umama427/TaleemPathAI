@@ -52,7 +52,7 @@ const TRANSCRIBE_MODELS: ModelCandidate[] = [{ model: 'gemini-3.5-transcribe' }]
 const PER_ATTEMPT_TIMEOUT_MS = 18_000;
 const TOTAL_REQUEST_BUDGET_MS = 45_000;
 const SEARCH_ATTEMPT_TIMEOUT_MS = 9_000;
-const RETRY_BACKOFF_MS = [2_000, 5_000];
+const RETRY_BACKOFF_MS = [2_500, 5_500, 9_000];
 const MIN_GAP_BETWEEN_REQUESTS_MS = 800;
 const MAX_CONCURRENT_GEMINI_CALLS = 1;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
@@ -146,10 +146,16 @@ function markModelCooldown(model: string, seconds?: number): void {
   modelCooldownUntil.set(model, Date.now() + durationMs);
 }
 
+function clearModelCooldown(model: string): void {
+  modelCooldownUntil.delete(model);
+}
+
 function getOrderedCandidates(preferred: ModelCandidate[]): ModelCandidate[] {
   const now = Date.now();
   const ready = preferred.filter((c) => (modelCooldownUntil.get(c.model) ?? 0) <= now);
-  const cooling = preferred.filter((c) => (modelCooldownUntil.get(c.model) ?? 0) > now);
+  const cooling = preferred
+    .filter((c) => (modelCooldownUntil.get(c.model) ?? 0) > now)
+    .sort((a, b) => (modelCooldownUntil.get(a.model) ?? 0) - (modelCooldownUntil.get(b.model) ?? 0));
   return [...ready, ...cooling];
 }
 
@@ -355,9 +361,9 @@ function ensureApiKey(): void {
  * Shared multi-model fallback + retry helper used by Agent 1, Agent 2, Agent 3,
  * and audio transcription.
  * - Passes `maxRetries: 0` at SDK level (prevents hidden 32s SDK hangs)
- * - Uses short exponential backoff (2s, 5s + jitter) across valid Gemini models
- * - Moves overloaded (503) and rate-limited (429) models to temporary cooldown
- * - Logs ONLY sanitized model names, HTTP status codes, and latency (never keys/OTP/CV text)
+ * - Rotates cleanly across healthy (non-cooling) models in the fallback chain
+ * - Uses wider jittered exponential backoff on repeated 503/429 bursts
+ * - Clears model cooldown on HTTP 200 and logs ONLY sanitized status/model/latency
  */
 async function generateWithFallback<T>(params: {
   agentLabel: string;
@@ -370,21 +376,45 @@ async function generateWithFallback<T>(params: {
   perAttemptTimeoutMs?: number;
   totalBudgetMs?: number;
   trackModelCooldown?: boolean;
+  maxAttempts?: number;
 }): Promise<T> {
   ensureApiKey();
   const perAttemptMs = params.perAttemptTimeoutMs ?? PER_ATTEMPT_TIMEOUT_MS;
   const deadline = Date.now() + (params.totalBudgetMs ?? TOTAL_REQUEST_BUDGET_MS);
-  const ordered = getOrderedCandidates(params.candidates);
   const delays = params.backoffDelaysMs ?? RETRY_BACKOFF_MS;
+  const maxAttempts =
+    params.maxAttempts ??
+    Math.max(params.candidates.length, Math.min(params.candidates.length + delays.length, 6));
 
-  // Build attempt plan: walk all candidates once, then cycle through again on retries
-  // up to `ordered.length + delays.length` so every model gets a chance quickly.
-  const maxAttempts = Math.max(ordered.length, Math.min(ordered.length + delays.length, 4));
   let lastError: AiServiceError | null = null;
+  let lastFailedModel: string | null = null;
+  let consecutiveBurstErrors = 0;
   let retryIndex = 0;
+  const triedInPass = new Set<string>();
+
+  const pickNextCandidate = (): ModelCandidate => {
+    const ordered = getOrderedCandidates(params.candidates);
+    const untriedReady = ordered.find(
+      (c) =>
+        !triedInPass.has(c.model) &&
+        c.model !== lastFailedModel &&
+        (modelCooldownUntil.get(c.model) ?? 0) <= Date.now(),
+    );
+    if (untriedReady) return untriedReady;
+
+    const untriedAny = ordered.find((c) => !triedInPass.has(c.model) && c.model !== lastFailedModel);
+    if (untriedAny) return untriedAny;
+
+    // Full pass exhausted — reset pass tracking and pick the healthiest/soonest-ready model
+    triedInPass.clear();
+    const alternate = ordered.find((c) => c.model !== lastFailedModel);
+    return alternate ?? ordered[0];
+  };
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const candidate = ordered[attempt % ordered.length];
+    const candidate = pickNextCandidate();
+    triedInPass.add(candidate.model);
+
     const remainingMs = deadline - Date.now();
     if (remainingMs < 2_500) {
       throw (
@@ -405,6 +435,7 @@ async function generateWithFallback<T>(params: {
     await acquireSlot();
     try {
       const result = await params.invoke(candidate, { timeout, maxRetries: 0 });
+      clearModelCooldown(candidate.model);
       console.log(
         `[AI] ${params.agentLabel} OK via ${candidate.model} (HTTP 200, ${Date.now() - attemptStart}ms)`,
       );
@@ -412,6 +443,7 @@ async function generateWithFallback<T>(params: {
     } catch (err) {
       const classified = classifyGeminiError(err);
       lastError = classified;
+      lastFailedModel = candidate.model;
       console.warn(
         `[AI] ${params.agentLabel} WARN ${candidate.model} failed (HTTP ${classified.status}, ${classified.code}, attempt ${attempt + 1}/${maxAttempts}, ${Date.now() - attemptStart}ms)`,
       );
@@ -420,31 +452,48 @@ async function generateWithFallback<T>(params: {
         throw classified;
       }
 
+      const isBurstError = classified.code === 'RATE_LIMITED' || classified.code === 'UPSTREAM_ERROR';
+      if (isBurstError) {
+        consecutiveBurstErrors += 1;
+      } else {
+        consecutiveBurstErrors = 0;
+      }
+
       if (params.trackModelCooldown !== false) {
         if (classified.code === 'RATE_LIMITED') {
           markModelCooldown(candidate.model, classified.retryAfterSeconds);
         } else if (classified.code === 'UPSTREAM_ERROR') {
-          markModelCooldown(candidate.model, 25);
+          // Escalate cooldown slightly on repeated 503 bursts so healthy models stay preferred
+          const cooldownSec = Math.min(60, 20 + consecutiveBurstErrors * 10);
+          markModelCooldown(candidate.model, cooldownSec);
         }
       }
 
       const hasMoreAttempts = attempt < maxAttempts - 1;
-      const nextCandidate = hasMoreAttempts ? ordered[(attempt + 1) % ordered.length] : null;
-      const switchingToFreshModel =
-        nextCandidate !== null && nextCandidate.model !== candidate.model;
+      if (hasMoreAttempts && delays.length > 0) {
+        const now = Date.now();
+        const hasFreshHealthyModel = params.candidates.some(
+          (c) =>
+            c.model !== candidate.model &&
+            !triedInPass.has(c.model) &&
+            (modelCooldownUntil.get(c.model) ?? 0) <= now,
+        );
 
-      // Immediately fall back to a different model without waiting; only apply
-      // exponential backoff (2s, then 5s + jitter) when retrying after cycling models.
-      if (hasMoreAttempts && !switchingToFreshModel && retryIndex < delays.length) {
-        const baseWait = delays[retryIndex];
-        retryIndex += 1;
-        const waitMs = baseWait + Math.floor(Math.random() * 400);
-        sleepMs = Math.min(waitMs, Math.max(0, deadline - Date.now() - 2_500));
-      } else if (hasMoreAttempts && switchingToFreshModel && attempt >= ordered.length - 1) {
-        // After the first full pass across all models, pause briefly before looping.
-        const baseWait = delays[Math.min(retryIndex, delays.length - 1)] ?? 2_000;
-        retryIndex += 1;
-        sleepMs = Math.min(baseWait + Math.floor(Math.random() * 350), Math.max(0, deadline - Date.now() - 2_500));
+        // Immediately switch to a healthy untried model on the first error;
+        // on repeated 503/429 bursts or after cycling models, apply wider jittered backoff.
+        const shouldBackoff = !hasFreshHealthyModel || consecutiveBurstErrors >= 2;
+        if (shouldBackoff) {
+          const baseWait = delays[Math.min(retryIndex, delays.length - 1)] ?? 2_500;
+          retryIndex += 1;
+          const jitterMs = Math.floor(Math.random() * 1_200);
+          const burstBonusMs = !hasFreshHealthyModel && consecutiveBurstErrors >= 2 ? 1_000 : 0;
+          const targetWaitMs =
+            classified.code === 'RATE_LIMITED' && !hasFreshHealthyModel && classified.retryAfterSeconds
+              ? Math.max(baseWait, Math.min(10_000, classified.retryAfterSeconds * 1000))
+              : baseWait + burstBonusMs;
+          const maxSafeWait = Math.max(0, deadline - Date.now() - 3_500);
+          sleepMs = Math.min(targetWaitMs + jitterMs, maxSafeWait);
+        }
       }
     } finally {
       releaseSlot();
@@ -1074,6 +1123,8 @@ Return ONLY valid JSON:
         candidates: TEXT_FALLBACK_MODELS,
         perAttemptTimeoutMs: PER_ATTEMPT_TIMEOUT_MS,
         totalBudgetMs: TOTAL_REQUEST_BUDGET_MS,
+        backoffDelaysMs: [2_500, 5_500, 9_000],
+        maxAttempts: 6,
         invoke: (candidate, reqOpts) =>
           ai.interactions.create(
             {
