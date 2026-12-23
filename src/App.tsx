@@ -119,13 +119,15 @@ function safeExternalUrl(url?: string): string | undefined {
   }
 }
 
-const AGENT2_RETRY_DELAYS_MS = [3_000, 7_000];
+const AGENT1_RETRY_DELAYS_MS = [2_000];
+const AGENT2_RETRY_DELAYS_MS = [2_000, 5_000];
+const AGENT3_RETRY_DELAYS_MS = [2_000];
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function isRetryableAgent2Error(err: unknown): boolean {
+function isRetryableAgentError(err: unknown): boolean {
   if (!(err instanceof ApiError)) return false;
   if (err.code === 'QUOTA_EXHAUSTED' || err.code === 'INVALID_API_KEY' || err.code === 'MISSING_API_KEY') {
     return false;
@@ -327,7 +329,7 @@ export default function App() {
         return { ok: true as const };
       } catch (err) {
         lastErr = err;
-        const canRetry = attempt < maxAutoRetries && isRetryableAgent2Error(err);
+        const canRetry = attempt < maxAutoRetries && isRetryableAgentError(err);
         if (!canRetry) break;
 
         const baseDelay = AGENT2_RETRY_DELAYS_MS[attempt];
@@ -360,28 +362,60 @@ export default function App() {
   const runAgent3Task = async (analysisId: string, forceRefresh = false) => {
     setAgent3Status('running');
     setAgentErrors((prev) => ({ ...prev, agent3: undefined }));
-    try {
-      const step3 = await api.generateInterviewQuestions(analysisId, forceRefresh);
-      setActiveAnalysis((prev) =>
-        prev && prev.id === analysisId
-          ? {
-              ...prev,
-              interviewQuestions: step3.questions,
-              interviewHistory: forceRefresh ? [] : prev.interviewHistory,
-              updatedAt: step3.analysis.updatedAt,
-            }
-          : step3.analysis,
-      );
-      setReusedFlags((prev) => ({ ...prev, agent3: Boolean(step3.reusedFromCache) }));
-      setAgent3Status('completed');
-      return { ok: true as const };
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Could not generate interview questions. Please retry.';
-      setAgent3Status('error');
-      setAgentErrors((prev) => ({ ...prev, agent3: message }));
-      return { ok: false as const, message, error: err };
+    setAgentNotes((prev) => ({ ...prev, agent3: 'Preparing tailored interview questions...' }));
+
+    const maxAutoRetries = AGENT3_RETRY_DELAYS_MS.length;
+    let lastErr: unknown = null;
+
+    for (let attempt = 0; attempt <= maxAutoRetries; attempt++) {
+      try {
+        if (attempt > 0) {
+          setAgentNotes((prev) => ({
+            ...prev,
+            agent3: `Retrying interview prep automatically (${attempt}/${maxAutoRetries})...`,
+          }));
+        }
+        const step3 = await api.generateInterviewQuestions(analysisId, forceRefresh);
+        setActiveAnalysis((prev) =>
+          prev && prev.id === analysisId
+            ? {
+                ...prev,
+                interviewQuestions: step3.questions,
+                interviewHistory: forceRefresh ? [] : prev.interviewHistory,
+                updatedAt: step3.analysis.updatedAt,
+              }
+            : step3.analysis,
+        );
+        setReusedFlags((prev) => ({ ...prev, agent3: Boolean(step3.reusedFromCache) }));
+        setAgentNotes((prev) => ({ ...prev, agent3: undefined }));
+        setAgent3Status('completed');
+        return { ok: true as const };
+      } catch (err) {
+        lastErr = err;
+        const canRetry = attempt < maxAutoRetries && isRetryableAgentError(err);
+        if (!canRetry) break;
+
+        const baseDelay = AGENT3_RETRY_DELAYS_MS[attempt];
+        const serverRetryMs =
+          err instanceof ApiError && err.code === 'RATE_LIMITED' && err.retryAfterSeconds
+            ? Math.min(15_000, Math.max(baseDelay, err.retryAfterSeconds * 1000))
+            : baseDelay;
+        const totalWaitMs = serverRetryMs + Math.floor(Math.random() * 500);
+        const waitSec = Math.max(1, Math.ceil(totalWaitMs / 1000));
+        setAgentNotes((prev) => ({
+          ...prev,
+          agent3: `Gemini is busy — retrying automatically in ${waitSec}s...`,
+        }));
+        await sleepMs(totalWaitMs);
+      }
     }
+
+    const message =
+      lastErr instanceof Error ? lastErr.message : 'Could not generate interview questions. Please retry.';
+    setAgentNotes((prev) => ({ ...prev, agent3: undefined }));
+    setAgent3Status('error');
+    setAgentErrors((prev) => ({ ...prev, agent3: message }));
+    return { ok: false as const, message, error: lastErr };
   };
 
   const handleRunPipeline = async (forceRefresh = false) => {
@@ -408,13 +442,52 @@ export default function App() {
     setAgent3Status('pending');
 
     try {
-      // Agent 1: Google Search grounded CV skill-gap analysis
-      const step1 = await api.runSkillGap(
-        cvText,
-        cvFilename || 'Uploaded_CV.txt',
-        finalTargetGoal,
-        forceRefresh,
-      );
+      // Agent 1: Google Search grounded CV skill-gap analysis (with automatic retry)
+      setAgentNotes({ agent1: 'Analyzing your CV and target requirements...' });
+      const maxAgent1Retries = AGENT1_RETRY_DELAYS_MS.length;
+      let step1: Awaited<ReturnType<typeof api.runSkillGap>> | null = null;
+      let agent1Err: unknown = null;
+
+      for (let attempt = 0; attempt <= maxAgent1Retries; attempt++) {
+        try {
+          if (attempt > 0) {
+            setAgentNotes((prev) => ({
+              ...prev,
+              agent1: `Retrying skill-gap research automatically (${attempt}/${maxAgent1Retries})...`,
+            }));
+          }
+          step1 = await api.runSkillGap(
+            cvText,
+            cvFilename || 'Uploaded_CV.txt',
+            finalTargetGoal,
+            forceRefresh,
+          );
+          break;
+        } catch (err) {
+          agent1Err = err;
+          const canRetry = attempt < maxAgent1Retries && isRetryableAgentError(err);
+          if (!canRetry) break;
+
+          const baseDelay = AGENT1_RETRY_DELAYS_MS[attempt];
+          const serverRetryMs =
+            err instanceof ApiError && err.code === 'RATE_LIMITED' && err.retryAfterSeconds
+              ? Math.min(15_000, Math.max(baseDelay, err.retryAfterSeconds * 1000))
+              : baseDelay;
+          const totalWaitMs = serverRetryMs + Math.floor(Math.random() * 500);
+          const waitSec = Math.max(1, Math.ceil(totalWaitMs / 1000));
+          setAgentNotes((prev) => ({
+            ...prev,
+            agent1: `Gemini is busy — retrying automatically in ${waitSec}s...`,
+          }));
+          await sleepMs(totalWaitMs);
+        }
+      }
+
+      if (!step1) {
+        throw agent1Err ?? new Error('Analysis pipeline failed. Please try again.');
+      }
+
+      setAgentNotes((prev) => ({ ...prev, agent1: undefined }));
       setActiveAnalysis(step1.analysis);
       setReusedFlags({ agent1: Boolean(step1.reusedFromCache) });
       setAgent1Status('completed');
@@ -457,6 +530,7 @@ export default function App() {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Analysis pipeline failed. Please try again.';
+      setAgentNotes((prev) => ({ ...prev, agent1: undefined }));
       setAgent1Status('error');
       setAgentErrors({ agent1: message });
       setBannerFromError(err, message, 'agent1');

@@ -27,18 +27,33 @@ const audioAi = new GoogleGenAI({
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
-// Validated Gemini models from current platform catalog:
-// - Fast, low-latency, quota-friendly primary model: 'gemini-3.5-flash-lite'
-// - Secondary fallback model: 'gemini-helium'
+// Validated Gemini models from the current platform catalog (deprecated 2.0/2.5
+// models are intentionally excluded to avoid 404 errors on new API keys):
+// - Primary fast & quota-friendly model: 'gemini-3.5-flash-lite' (minimal thinking)
+// - Secondary fallback: 'gemini-helium' (minimal thinking)
+// - Tertiary fallback: 'gemini-4-hydrogen' (low thinking; 'minimal' returns 400)
 // - Audio transcription model (v1beta): 'gemini-3.5-transcribe'
-const FAST_LIGHT_MODEL = 'gemini-3.5-flash-lite';
-const SECONDARY_MODEL = 'gemini-helium';
-const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+export interface ModelCandidate {
+  model: string;
+  thinkingLevel?: 'minimal' | 'low';
+}
+
+const TEXT_FALLBACK_MODELS: ModelCandidate[] = [
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal' },
+  { model: 'gemini-helium', thinkingLevel: 'minimal' },
+  { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
+];
+const GROUNDED_SEARCH_MODELS: ModelCandidate[] = [
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal' },
+  { model: 'gemini-helium', thinkingLevel: 'minimal' },
+];
+const TRANSCRIBE_MODELS: ModelCandidate[] = [{ model: 'gemini-3.5-transcribe' }];
 
 const PER_ATTEMPT_TIMEOUT_MS = 18_000;
-const TOTAL_REQUEST_BUDGET_MS = 34_000;
-const SEARCH_ATTEMPT_TIMEOUT_MS = 12_000;
-const MIN_GAP_BETWEEN_REQUESTS_MS = 600;
+const TOTAL_REQUEST_BUDGET_MS = 45_000;
+const SEARCH_ATTEMPT_TIMEOUT_MS = 9_000;
+const RETRY_BACKOFF_MS = [2_000, 5_000];
+const MIN_GAP_BETWEEN_REQUESTS_MS = 800;
 const MAX_CONCURRENT_GEMINI_CALLS = 1;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 const SEARCH_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes when search-grounding quota hits 429
@@ -127,14 +142,15 @@ function markSearchGroundingCooldown(seconds?: number): void {
 }
 
 function markModelCooldown(model: string, seconds?: number): void {
-  const durationMs = seconds ? Math.min(120_000, Math.max(10_000, seconds * 1000)) : 20_000;
+  const durationMs = seconds ? Math.min(120_000, Math.max(15_000, seconds * 1000)) : 20_000;
   modelCooldownUntil.set(model, Date.now() + durationMs);
 }
 
-function getOrderedAvailableModels(preferred: string[]): string[] {
+function getOrderedCandidates(preferred: ModelCandidate[]): ModelCandidate[] {
   const now = Date.now();
-  const ready = preferred.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
-  return ready.length > 0 ? ready : preferred;
+  const ready = preferred.filter((c) => (modelCooldownUntil.get(c.model) ?? 0) <= now);
+  const cooling = preferred.filter((c) => (modelCooldownUntil.get(c.model) ?? 0) > now);
+  return [...ready, ...cooling];
 }
 
 function makeCacheKey(namespace: string, payload: unknown): string {
@@ -336,90 +352,115 @@ function ensureApiKey(): void {
 }
 
 /**
- * Runs a Gemini call with:
- * - maxRetries: 0 at SDK level (no 32s hidden SDK hangs!)
- * - Per-attempt and total wall-clock deadlines strictly below browser timeout
- * - Per-model cooldown tracking so rate-limited models fail fast
- * - Backoff sleeps executed OUTSIDE the concurrency slot
+ * Shared multi-model fallback + retry helper used by Agent 1, Agent 2, Agent 3,
+ * and audio transcription.
+ * - Passes `maxRetries: 0` at SDK level (prevents hidden 32s SDK hangs)
+ * - Uses short exponential backoff (2s, 5s + jitter) across valid Gemini models
+ * - Moves overloaded (503) and rate-limited (429) models to temporary cooldown
+ * - Logs ONLY sanitized model names, HTTP status codes, and latency (never keys/OTP/CV text)
  */
-async function callGeminiWithPolicy<T>(params: {
-  models: string[];
-  invoke: (model: string, requestOptions: { timeout: number; maxRetries: number }) => Promise<T>;
-  maxRetriesPerModel?: number;
+async function generateWithFallback<T>(params: {
+  agentLabel: string;
+  candidates: ModelCandidate[];
+  invoke: (
+    candidate: ModelCandidate,
+    requestOptions: { timeout: number; maxRetries: number },
+  ) => Promise<T>;
+  backoffDelaysMs?: number[];
   perAttemptTimeoutMs?: number;
   totalBudgetMs?: number;
   trackModelCooldown?: boolean;
 }): Promise<T> {
   ensureApiKey();
-  const maxRetries = params.maxRetriesPerModel ?? 0;
   const perAttemptMs = params.perAttemptTimeoutMs ?? PER_ATTEMPT_TIMEOUT_MS;
   const deadline = Date.now() + (params.totalBudgetMs ?? TOTAL_REQUEST_BUDGET_MS);
-  const modelsToTry = getOrderedAvailableModels(params.models);
+  const ordered = getOrderedCandidates(params.candidates);
+  const delays = params.backoffDelaysMs ?? RETRY_BACKOFF_MS;
+
+  // Build attempt plan: walk all candidates once, then cycle through again on retries
+  // up to `ordered.length + delays.length` so every model gets a chance quickly.
+  const maxAttempts = Math.max(ordered.length, Math.min(ordered.length + delays.length, 4));
   let lastError: AiServiceError | null = null;
+  let retryIndex = 0;
 
-  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
-    const model = modelsToTry[mIdx];
-    const hasFallbackModel = mIdx < modelsToTry.length - 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const candidate = ordered[attempt % ordered.length];
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 2_500) {
+      throw (
+        lastError ||
+        new AiServiceError({
+          message: 'The AI request took too long and timed out. Please retry this step.',
+          code: 'TIMEOUT',
+          status: 504,
+          retryable: true,
+        })
+      );
+    }
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const remainingMs = deadline - Date.now();
-      if (remainingMs < 2_500) {
-        throw (
-          lastError ||
-          new AiServiceError({
-            message: 'The AI request took too long and timed out. Please retry this step.',
-            code: 'TIMEOUT',
-            status: 504,
-            retryable: true,
-          })
-        );
+    const timeout = Math.min(perAttemptMs, remainingMs);
+    let sleepMs = 0;
+    const attemptStart = Date.now();
+
+    await acquireSlot();
+    try {
+      const result = await params.invoke(candidate, { timeout, maxRetries: 0 });
+      console.log(
+        `[AI] ${params.agentLabel} OK via ${candidate.model} (HTTP 200, ${Date.now() - attemptStart}ms)`,
+      );
+      return result;
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      lastError = classified;
+      console.warn(
+        `[AI] ${params.agentLabel} WARN ${candidate.model} failed (HTTP ${classified.status}, ${classified.code}, attempt ${attempt + 1}/${maxAttempts}, ${Date.now() - attemptStart}ms)`,
+      );
+
+      if (!classified.retryable) {
+        throw classified;
       }
 
-      const timeout = Math.min(perAttemptMs, remainingMs);
-      let sleepMs = 0;
-      let shouldSwitchModel = false;
-
-      await acquireSlot();
-      try {
-        return await params.invoke(model, { timeout, maxRetries: 0 });
-      } catch (err) {
-        const classified = classifyGeminiError(err);
-        lastError = classified;
-
-        if (!classified.retryable) {
-          throw classified;
+      if (params.trackModelCooldown !== false) {
+        if (classified.code === 'RATE_LIMITED') {
+          markModelCooldown(candidate.model, classified.retryAfterSeconds);
+        } else if (classified.code === 'UPSTREAM_ERROR') {
+          markModelCooldown(candidate.model, 25);
         }
-
-        if (classified.code === 'RATE_LIMITED' && params.trackModelCooldown !== false) {
-          markModelCooldown(model, classified.retryAfterSeconds);
-        }
-
-        if (
-          (classified.code === 'RATE_LIMITED' ||
-            classified.code === 'TIMEOUT' ||
-            classified.code === 'UPSTREAM_ERROR') &&
-          hasFallbackModel
-        ) {
-          shouldSwitchModel = true;
-        } else if (attempt < maxRetries && deadline - Date.now() > 4_000) {
-          const waitMs = Math.min(4_000, 1_200 * 2 ** attempt) + Math.floor(Math.random() * 350);
-          sleepMs = Math.min(waitMs, Math.max(0, deadline - Date.now() - 2_500));
-        }
-      } finally {
-        releaseSlot();
       }
 
-      if (shouldSwitchModel) break;
-      if (sleepMs > 0) await sleep(sleepMs);
+      const hasMoreAttempts = attempt < maxAttempts - 1;
+      const nextCandidate = hasMoreAttempts ? ordered[(attempt + 1) % ordered.length] : null;
+      const switchingToFreshModel =
+        nextCandidate !== null && nextCandidate.model !== candidate.model;
+
+      // Immediately fall back to a different model without waiting; only apply
+      // exponential backoff (2s, then 5s + jitter) when retrying after cycling models.
+      if (hasMoreAttempts && !switchingToFreshModel && retryIndex < delays.length) {
+        const baseWait = delays[retryIndex];
+        retryIndex += 1;
+        const waitMs = baseWait + Math.floor(Math.random() * 400);
+        sleepMs = Math.min(waitMs, Math.max(0, deadline - Date.now() - 2_500));
+      } else if (hasMoreAttempts && switchingToFreshModel && attempt >= ordered.length - 1) {
+        // After the first full pass across all models, pause briefly before looping.
+        const baseWait = delays[Math.min(retryIndex, delays.length - 1)] ?? 2_000;
+        retryIndex += 1;
+        sleepMs = Math.min(baseWait + Math.floor(Math.random() * 350), Math.max(0, deadline - Date.now() - 2_500));
+      }
+    } finally {
+      releaseSlot();
+    }
+
+    if (sleepMs > 0) {
+      await sleep(sleepMs);
     }
   }
 
   throw (
     lastError ||
     new AiServiceError({
-      message: 'AI service request failed. Please try again.',
+      message: 'All available Gemini models are temporarily busy. Please retry this step shortly.',
       code: 'UPSTREAM_ERROR',
-      status: 502,
+      status: 503,
       retryable: true,
     })
   );
@@ -564,22 +605,25 @@ Return ONLY valid JSON:
       let groundingFallbackReason: GroundingFallbackReason | undefined;
       let groundingNote: string | undefined;
       let groundingRetryAfterSeconds: number | undefined;
+      const agent1Start = Date.now();
 
       // Attempt 1: Live Google Search grounding (fast fail if quota is exhausted)
       if (isSearchGroundingAvailable()) {
         try {
-          const interaction = await callGeminiWithPolicy({
-            models: [FAST_LIGHT_MODEL],
+          const interaction = await generateWithFallback({
+            agentLabel: 'Agent1:Grounded',
+            candidates: GROUNDED_SEARCH_MODELS,
             perAttemptTimeoutMs: SEARCH_ATTEMPT_TIMEOUT_MS,
-            totalBudgetMs: SEARCH_ATTEMPT_TIMEOUT_MS + 1_000,
+            totalBudgetMs: SEARCH_ATTEMPT_TIMEOUT_MS + 1_500,
+            backoffDelaysMs: [], // Fail fast into non-grounded fallback if search is overloaded/429
             trackModelCooldown: false, // 429 may be search-tool quota, not model quota!
-            invoke: (model, reqOpts) =>
+            invoke: (candidate, reqOpts) =>
               ai.interactions.create(
                 {
-                  model,
+                  model: candidate.model,
                   input: groundedPrompt,
                   tools: [{ type: 'google_search' }],
-                  generation_config: { thinking_level: 'minimal' },
+                  generation_config: { thinking_level: candidate.thinkingLevel ?? 'minimal' },
                   store: false,
                 },
                 reqOpts,
@@ -607,6 +651,7 @@ Return ONLY valid JSON:
           } else if (classified.code === 'INVALID_API_KEY' || classified.code === 'MISSING_API_KEY') {
             throw classified;
           } else {
+            markSearchGroundingCooldown(60);
             groundingMode = 'standard_ai';
             groundingFallbackReason = 'search_unavailable';
             groundingNote = SEARCH_UNAVAILABLE_NOTE;
@@ -636,16 +681,18 @@ ${trimmedCv}
 
 Return ONLY valid JSON matching the schema.`;
 
-        const interaction = await callGeminiWithPolicy({
-          models: [FAST_LIGHT_MODEL, SECONDARY_MODEL],
+        const remainingAgent1BudgetMs = Math.max(15_000, TOTAL_REQUEST_BUDGET_MS - (Date.now() - agent1Start));
+        const interaction = await generateWithFallback({
+          agentLabel: 'Agent1:Fallback',
+          candidates: TEXT_FALLBACK_MODELS,
           perAttemptTimeoutMs: PER_ATTEMPT_TIMEOUT_MS,
-          totalBudgetMs: TOTAL_REQUEST_BUDGET_MS,
-          invoke: (model, reqOpts) =>
+          totalBudgetMs: remainingAgent1BudgetMs,
+          invoke: (candidate, reqOpts) =>
             ai.interactions.create(
               {
-                model,
+                model: candidate.model,
                 input: standardPrompt,
-                generation_config: { thinking_level: 'minimal' },
+                generation_config: { thinking_level: candidate.thinkingLevel ?? 'minimal' },
                 response_format: {
                   type: 'text',
                   mime_type: 'application/json',
@@ -770,6 +817,7 @@ CV EXCERPT: ${cvExcerpt}`;
       let groundingFallbackReason: GroundingFallbackReason | undefined;
       let groundingNote: string | undefined;
       let groundingRetryAfterSeconds: number | undefined;
+      const agent2Start = Date.now();
 
       if (isSearchGroundingAvailable()) {
         const groundedPrompt = `
@@ -795,18 +843,20 @@ Return ONLY valid JSON:
 }`;
 
         try {
-          const interaction = await callGeminiWithPolicy({
-            models: [FAST_LIGHT_MODEL],
+          const interaction = await generateWithFallback({
+            agentLabel: 'Agent2:Grounded',
+            candidates: GROUNDED_SEARCH_MODELS,
             perAttemptTimeoutMs: SEARCH_ATTEMPT_TIMEOUT_MS,
-            totalBudgetMs: SEARCH_ATTEMPT_TIMEOUT_MS + 1_000,
+            totalBudgetMs: SEARCH_ATTEMPT_TIMEOUT_MS + 1_500,
+            backoffDelaysMs: [],
             trackModelCooldown: false,
-            invoke: (model, reqOpts) =>
+            invoke: (candidate, reqOpts) =>
               ai.interactions.create(
                 {
-                  model,
+                  model: candidate.model,
                   input: groundedPrompt,
                   tools: [{ type: 'google_search' }],
-                  generation_config: { thinking_level: 'minimal' },
+                  generation_config: { thinking_level: candidate.thinkingLevel ?? 'minimal' },
                   store: false,
                 },
                 reqOpts,
@@ -832,6 +882,7 @@ Return ONLY valid JSON:
           } else if (classified.code === 'INVALID_API_KEY' || classified.code === 'MISSING_API_KEY') {
             throw classified;
           } else {
+            markSearchGroundingCooldown(60);
             groundingFallbackReason = 'search_unavailable';
             groundingNote = SEARCH_UNAVAILABLE_NOTE;
           }
@@ -856,16 +907,18 @@ ${baseContext}
 
 Return ONLY valid JSON matching the schema.`;
 
-        const interaction = await callGeminiWithPolicy({
-          models: [FAST_LIGHT_MODEL, SECONDARY_MODEL],
+        const remainingAgent2BudgetMs = Math.max(15_000, TOTAL_REQUEST_BUDGET_MS - (Date.now() - agent2Start));
+        const interaction = await generateWithFallback({
+          agentLabel: 'Agent2:Roadmap',
+          candidates: TEXT_FALLBACK_MODELS,
           perAttemptTimeoutMs: PER_ATTEMPT_TIMEOUT_MS,
-          totalBudgetMs: TOTAL_REQUEST_BUDGET_MS,
-          invoke: (model, reqOpts) =>
+          totalBudgetMs: remainingAgent2BudgetMs,
+          invoke: (candidate, reqOpts) =>
             ai.interactions.create(
               {
-                model,
+                model: candidate.model,
                 input: standardPrompt,
-                generation_config: { thinking_level: 'minimal' },
+                generation_config: { thinking_level: candidate.thinkingLevel ?? 'minimal' },
                 response_format: {
                   type: 'text',
                   mime_type: 'application/json',
@@ -1016,16 +1069,17 @@ Return ONLY valid JSON:
   ]
 }`;
 
-      const interaction = await callGeminiWithPolicy({
-        models: [FAST_LIGHT_MODEL, SECONDARY_MODEL],
+      const interaction = await generateWithFallback({
+        agentLabel: 'Agent3:Questions',
+        candidates: TEXT_FALLBACK_MODELS,
         perAttemptTimeoutMs: PER_ATTEMPT_TIMEOUT_MS,
         totalBudgetMs: TOTAL_REQUEST_BUDGET_MS,
-        invoke: (model, reqOpts) =>
+        invoke: (candidate, reqOpts) =>
           ai.interactions.create(
             {
-              model,
+              model: candidate.model,
               input: prompt,
-              generation_config: { thinking_level: 'minimal' },
+              generation_config: { thinking_level: candidate.thinkingLevel ?? 'minimal' },
               response_format: {
                 type: 'text',
                 mime_type: 'application/json',
@@ -1105,16 +1159,17 @@ Return ONLY valid JSON:
   "sampleBetterAnswer": "A concise, natural, high-scoring spoken answer (STAR format) grounded strictly in this candidate's actual CV."
 }`;
 
-  const interaction = await callGeminiWithPolicy({
-    models: [FAST_LIGHT_MODEL, SECONDARY_MODEL],
+  const interaction = await generateWithFallback({
+    agentLabel: 'Agent3:Evaluate',
+    candidates: TEXT_FALLBACK_MODELS,
     perAttemptTimeoutMs: PER_ATTEMPT_TIMEOUT_MS,
     totalBudgetMs: TOTAL_REQUEST_BUDGET_MS,
-    invoke: (model, reqOpts) =>
+    invoke: (candidate, reqOpts) =>
       ai.interactions.create(
         {
-          model,
+          model: candidate.model,
           input: prompt,
-          generation_config: { thinking_level: 'minimal' },
+          generation_config: { thinking_level: candidate.thinkingLevel ?? 'minimal' },
           response_format: {
             type: 'text',
             mime_type: 'application/json',
@@ -1171,14 +1226,16 @@ Return ONLY valid JSON:
 // -----------------------------------------------------------------------------
 export async function transcribeAudioClip(base64Audio: string, mimeType: string): Promise<string> {
   const safeMime = mimeType.split(';')[0].trim() || 'audio/webm';
-  const interaction = await callGeminiWithPolicy({
-    models: [TRANSCRIBE_MODEL],
+  const interaction = await generateWithFallback({
+    agentLabel: 'Audio:Transcribe',
+    candidates: TRANSCRIBE_MODELS,
     perAttemptTimeoutMs: 25_000,
-    totalBudgetMs: 30_000,
-    invoke: (model, reqOpts) =>
+    totalBudgetMs: 35_000,
+    backoffDelaysMs: [2_000],
+    invoke: (candidate, reqOpts) =>
       audioAi.interactions.create(
         {
-          model,
+          model: candidate.model,
           input: [
             {
               type: 'audio',
